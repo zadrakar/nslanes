@@ -609,7 +609,8 @@ case $cmd in
         ;;
     up|down)
         (( $# == 1 )) || die "usage: nslanes-helper $cmd TUNNEL"
-        check_name "$1"
+        # down also cleans up after a tunnel whose configuration has been removed meanwhile
+        if [[ $cmd == up ]]; then check_name "$1"; else [[ $1 =~ $name_re ]] || die "invalid tunnel name: $1"; fi
         require_unit "$(tunnel_cgroup "$1")"
         if [[ $cmd == up ]]; then
             trap 'tunnel_down "$1"' EXIT    # a failed start leaves nothing behind
