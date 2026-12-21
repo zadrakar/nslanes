@@ -111,10 +111,13 @@ proxy_state() {
     fi
     echo "$port $st"
 }
-proxy_text() {    # for the overview: —, :1081, :1081 active, :1081 paused
+# "—" for "none"; outside a UTF-8 locale (ssh without LANG) column(1) would print it as \xe2\x80\x94
+none=—
+[[ $(locale charmap 2>/dev/null) == UTF-8 ]] || none=-
+proxy_text() {    # for the overview: none, :1081, :1081 active, :1081 paused
     local port st
     read -r port st <<<"$(proxy_state "$1")"
-    if [[ $port == off ]]; then echo —
+    if [[ $port == off ]]; then echo "$none"
     elif [[ $st == listening ]]; then echo ":$port"
     else echo ":$port $st"; fi
 }
@@ -220,11 +223,11 @@ draw_main() {
         if is_up "$t"; then s+="$(paint $G "$(pad up 6)")"; else s+="$(paint $DIM "$(pad down 6)")"; fi
         if is_permanent "$t"; then s+=" $(pad permanent 11)"; else s+=" $(pad 'on demand' 11)"; fi
         p=$(proxy_text "$t")
-        if [[ $p == — ]]; then s+=" $(paint $DIM "$(pad "$p" 14)")"
+        if [[ $p == "$none" ]]; then s+=" $(paint $DIM "$(pad "$p" 14)")"
         elif [[ $p == *' '@(paused|failed|closing) ]]; then s+=" $(paint $Y "$(pad "$p" 14)")"
         else s+=" $(paint $G "$(pad "$p" 14)")"; fi
         p=$(programs_in "$t")
-        s+=" ${p:-$(paint $DIM —)}"
+        s+=" ${p:-$(paint $DIM "$none")}"
         out+="$s"$'\e[K\n'
     done
     if (( ${#msgs[@]} )); then
