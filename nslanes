@@ -43,11 +43,15 @@ api_min=1
 ff_profile=${NSLANES_FIREFOX_PROFILE:-nslanes}
 
 # Inner step: already runs in the tunnel as you, but with the clean environment from the helper.
-# Restores the original environment variables and runs the command.
+# Restores the original environment variables and umask (the first entry) and runs the command.
 if [[ ${1:-} == --inside ]]; then
     mapfile -d '' -t vars <"$2"
     rm -f -- "$2"
     shift 2
+    if [[ ${vars[0]:-} =~ ^NSLANES_UMASK=([0-7]{3,4})$ ]]; then
+        umask "${BASH_REMATCH[1]}"
+        vars=("${vars[@]:1}")
+    fi
     exec env -i "${vars[@]}" "$@"
 fi
 
@@ -97,11 +101,13 @@ proxy_port() {
 proxy_on() { systemctl -q is-enabled "nslanes-proxy@$1.socket" 2>/dev/null; }
 # proxy_state TUNNEL – off, or "PORT STATE": listening (waits for a connection), active (connections go through
 # it), closing (the tunnel cannot come up, connections are closed), paused (on, but stopped with the tunnel until
-# start or reboot), failed
+# start or reboot; connections are closed meanwhile), failed
 proxy_state() {
     local port st pid
     proxy_on "$1" && port=$(proxy_port "$1") && [[ -n $port ]] || { echo off; return 0; }
-    if systemctl -q is-active "nslanes-proxy@$1.service"; then
+    if [[ -e /run/nslanes/paused/$1 ]]; then
+        st=paused
+    elif systemctl -q is-active "nslanes-proxy@$1.service"; then
         # without the tunnel the proxy only closes connections (its target is the non-existent no-tunnel.sock)
         pid=$(systemctl show -P MainPID "nslanes-proxy@$1.service")
         if [[ $(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) == *no-tunnel.sock* ]]; then st=closing; else st=active; fi
@@ -255,7 +261,7 @@ tunnel_menu() {
                 items+=(end);      descs+=("end the programs in it$([[ -n $perm ]] && echo ', the tunnel stays up' || echo ' – the tunnel then goes down by itself')")
             fi
         else
-            items+=(start);        descs+=("bring it up$([[ -n $perm ]] || echo ' – it goes down again once nothing runs in it')$([[ $pst != @(paused|failed) ]] || echo ', the proxy listens again')")
+            items+=(start);        descs+=("bring it up$([[ -n $perm ]] || echo ' – it goes down again once nothing runs in it')$([[ $pst != @(paused|failed) ]] || echo ', the proxy works again')")
         fi
         if [[ -n $perm ]]; then
             items+=(on-demand);    descs+=("stop being permanent: down once nothing runs in it, not started at boot")
@@ -540,6 +546,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 {
+    printf 'NSLANES_UMASK=%s\0' "$(umask)"    # the helper runs with 022
     env -0 | grep -zv '^NSLANES_IP=' || true
     printf 'NSLANES_TUNNEL=%s\0' "$tunnel"
     [[ -z $family ]] || printf 'NSLANES_IP=%s\0' "$family"

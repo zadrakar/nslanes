@@ -53,7 +53,8 @@ version:
 install-files: version
 	install -d -m 0755 $(DESTDIR)$(BINDIR) $(DESTDIR)$(LIBEXECDIR) $(DESTDIR)$(SYSTEMDUNITDIR) \
 		$(DESTDIR)$(SYSUSERSDIR) $(DESTDIR)$(TMPFILESDIR) $(DESTDIR)$(ZSHCOMPDIR) $(DESTDIR)$(BASHCOMPDIR)
-	install -d -m 0750 $(DESTDIR)$(SUDOERSDIR)
+	@# an existing sudoers.d keeps its permissions
+	[ -d $(DESTDIR)$(SUDOERSDIR) ] || install -d -m 0750 $(DESTDIR)$(SUDOERSDIR)
 	install -d -m 0755 $(DESTDIR)/etc/nslanes
 	install -d -m 0700 $(DESTDIR)/etc/nslanes/tunnels
 	$(SUBST) nslanes >$(DESTDIR)$(BINDIR)/nslanes && chmod 0755 $(DESTDIR)$(BINDIR)/nslanes
@@ -69,8 +70,7 @@ install-files: version
 	@# the sudoers file is checked before it takes effect: a broken one would lock sudo
 	$(SUBST) nslanes.sudoers.in >$(DESTDIR)$(SUDOERSDIR)/.50-nslanes.tmp
 	chmod 0440 $(DESTDIR)$(SUDOERSDIR)/.50-nslanes.tmp
-	if command -v visudo >/dev/null; then visudo -cqf $(DESTDIR)$(SUDOERSDIR)/.50-nslanes.tmp \
-		|| { rm -f $(DESTDIR)$(SUDOERSDIR)/.50-nslanes.tmp; exit 1; }; fi
+	visudo -cqf $(DESTDIR)$(SUDOERSDIR)/.50-nslanes.tmp || { rm -f $(DESTDIR)$(SUDOERSDIR)/.50-nslanes.tmp; exit 1; }
 	mv -f $(DESTDIR)$(SUDOERSDIR)/.50-nslanes.tmp $(DESTDIR)$(SUDOERSDIR)/50-nslanes
 	@# settings: an example the first time, never overwritten
 	[ -e $(DESTDIR)/etc/nslanes/nslanes.conf ] || install -m 0644 nslanes.conf.example $(DESTDIR)/etc/nslanes/nslanes.conf
@@ -79,6 +79,12 @@ install:
 	@if command -v pacman >/dev/null && pacman -Qq nslanes >/dev/null 2>&1; then \
 		echo "the package nslanes is installed – remove it first (never both on one machine)" >&2; exit 1; fi
 	@[ "$$(id -u)" = 0 ] || { echo "run it as root: sudo make install" >&2; exit 1; }
+	@# sudo lets the group run the helper as root: every directory up to it must be root's and writable by root only
+	@d=$(LIBEXECDIR); while :; do \
+		if [ -e "$$d" ] && { [ "$$(stat -c %u "$$d")" != 0 ] || [ -n "$$(find "$$d" -maxdepth 0 -perm /022)" ]; }; then \
+			echo "$$d is not owned by root or is writable by others – the helper cannot live under it" >&2; exit 1; fi; \
+		[ "$$d" = / ] && break; d=$$(dirname "$$d"); done
+	@command -v visudo >/dev/null || { echo "visudo is missing (package sudo) – the sudoers file cannot be checked" >&2; exit 1; }
 	$(MAKE) --no-print-directory install-files
 	systemd-sysusers $(SYSUSERSDIR)/nslanes.conf
 	systemd-tmpfiles --create $(TMPFILESDIR)/nslanes.conf

@@ -46,7 +46,7 @@ everything else to the user (dadevel/wg-netns, namespaced-openvpn).
 
 ```bash
 git clone https://github.com/zadrakar/nslanes && cd nslanes
-sudo make install                                   # to /usr/local; or the AUR package nslanes
+sudo make install                                   # to /usr/local (an AUR package is planned)
 sudo usermod -aG nslanes "$USER"                    # then log in again (a reboot is simplest)
 sudo install -m 600 ~/Downloads/NL-FREE-1.conf /etc/nslanes/tunnels/proton-nl.conf
 nslanes proton-nl curl https://ipinfo.io
@@ -54,16 +54,19 @@ nslanes proton-nl curl https://ipinfo.io
 
 ### Requirements
 
-- Linux with systemd (tested with 262), bash ≥ 5, iproute2, util-linux, sudo.
+- Linux with systemd (tested with 255–262) and the unified cgroup hierarchy (cgroup v2, the default since
+  systemd 247), bash ≥ 5, iproute2, util-linux, sudo.
 - `wireguard-tools` (`wg`, `wg-quick strip`) and the WireGuard kernel module (in Linux since 5.6).
-- For the proxy: `microsocks`, `nftables`, `systemd-socket-proxyd` (part of systemd).
+- For the proxy: `microsocks`, `nftables`, `systemd-socket-proxyd` (part of systemd; Debian and Ubuntu ship
+  it in the package `systemd`).
 - Optional: `libnotify` (errors as notifications when started from a launcher), Firefox, zsh or
   bash-completion for completion.
 - `-4`/`-6` are optional and need more (see below); nslanes checks them on each machine.
 - Building: `make`, `git` (for the version; or `make VERSION=x.y.z`).
 
-Tested on Arch Linux. Firefox from a snap (Ubuntu's default) or Flatpak and systems with SELinux or AppArmor
-policies are not tested.
+Tested on Arch Linux, Debian 13 and Ubuntu 24.04 (there `-4`/`-6` are refused: its util-linux 2.39 has no
+`setpriv --seccomp-filter`, which came with 2.40). Firefox from a snap (Ubuntu's default) or Flatpak and
+systems with SELinux or AppArmor policies are not tested.
 
 ### Tunnels
 
@@ -112,8 +115,9 @@ nslanes warp curl -s https://www.cloudflare.com/cdn-cgi/trace    # check: warp=o
   families. The program gets a seccomp filter (`setpriv --seccomp-filter`) that refuses sockets of the other
   family with `EAFNOSUPPORT`, so it falls back to the allowed family at once, and its own `/etc/resolv.conf`
   with only the DNS servers of that family. Because of `no_new_privs`, `sudo` and setuid programs do not work
-  in such a program or shell. It is not a sandbox: `io_uring` or 32-bit programs get around it.
-  It needs x86_64 or aarch64, util-linux with `setpriv --seccomp-filter`, seccomp in the kernel, and
+  in such a program or shell. It is a preference, not a barrier: `io_uring` or 32-bit system calls get around
+  it (they still go only through the tunnel).
+  It needs x86_64 or aarch64, util-linux ≥ 2.40 (`setpriv --seccomp-filter`), seccomp in the kernel, and
   permission to bind-mount over `/etc/resolv.conf` in the namespace. The helper tests all that once per boot
   in a throwaway namespace; where it fails, `-4`/`-6` are refused with the reason and everything else works.
 - Started without a terminal (a launcher, a panel), errors show up as notifications.
@@ -140,12 +144,14 @@ nslanes --proxy warp off
   network.
 - **Up and down:** five minutes after the last connection the proxy ends and an on-demand tunnel goes down;
   the next connection brings it up again. *on* lasts across reboots. *stop* pauses the proxy too (otherwise
-  its next connection would bring the tunnel straight back); *start* or a reboot resumes it.
+  its next connection would bring the tunnel straight back): its port stays taken, connections are closed,
+  and *start* or a reboot resumes it.
 - **Kill switch:** microsocks runs in the namespace, so it has no way out when the tunnel is down. It
   resolves names through the tunnel's DNS – let the client send names (`socks5h://` in curl).
 - **When the tunnel cannot come up** (another tunnel of its exclusive group is in use), the proxy closes
   connections at once, so the program tries another proxy; after 10 s without a connection it tries again.
 - **Who can use it:** any program of any local user (127.0.0.1, no password); nothing outside the machine.
+  A connection to it may also switch an idle tunnel of the same exclusive group, as `nslanes TUNNEL` does.
 
 ## Settings
 
@@ -175,8 +181,8 @@ it. Making one permanent makes the others of the group on demand.
   group `nslanes`, `/etc/sudoers.d/50-nslanes`, only the user subcommands); the helper enters the namespace and
   switches back to the calling user before running the program. The environment (DISPLAY, D-Bus …) goes
   through a file in `$XDG_RUNTIME_DIR`, read by the program's side only, so it does not show up in `ps`.
-- **Files at run time** live in `/run/nslanes/` (markers of running programs, a lock, the `-4/-6` files and
-  self-test result).
+- **Files at run time** live in `/run/nslanes/`: markers of running programs and of the namespaces nslanes
+  created and a lock (readable by root only), paused proxies, the `-4/-6` files and the self-test result.
 
 | Installed file | What it does |
 |---|---|
@@ -197,16 +203,26 @@ it. Making one permanent makes the others of the group on demand.
 - The proxy is open to every local user (127.0.0.1, no password). It can reach the internet through the
   tunnel only: an nftables table inside the tunnel's namespace stops the proxy (uid `nobody`) from reaching
   the namespace's own addresses, so services that programs in the tunnel bind to localhost stay private.
+- While the proxy is on, its port is held by systemd even when the tunnel is stopped, so no other local user
+  can take it over. After *off* the port is free; point programs elsewhere before switching a proxy off.
+  Inside the tunnel the proxy refuses to start when a program there already listens on its port 1080.
 - The helper never runs a program as root, accepts only configured tunnel names, takes no paths or
   environment from the caller, and refuses its unit-only subcommands outside their own systemd units.
+  It never removes a network namespace or interface of a tunnel's name that it did not create.
+- sudo logs every command it runs, so the command lines of `nslanes TUNNEL COMMAND …` end up in the journal
+  (secrets in arguments too). The sudoers file is meant for the usual `env_reset` defaults; do not combine
+  it with `setenv` or `!env_reset`.
 - A namespace separates the network only; it is not a sandbox. Programs still see your files and desktop.
 
 Report vulnerabilities privately – see [SECURITY.md](SECURITY.md).
 
 ## Limits
 
-- When a program hands work to something running outside the tunnel (a link opened through `xdg-open` in your
-  main browser), that work goes outside the tunnel.
+- When a program hands work to something running outside the tunnel, that work goes outside the tunnel:
+  a link opened through `xdg-open` in your main browser, `systemd-run --user`, D-Bus activated services,
+  desktop portals – anything reached through a Unix socket, which a network namespace does not separate.
+- A name service cache (`nscd`, `unscd`) answers lookups from the tunnel too, from the main network's DNS;
+  the resulting connections still go through the tunnel. Do not run one if that matters.
 - Systemd is required; there is no rootless mode.
 
 ## Debugging

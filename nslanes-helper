@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # SPDX-License-Identifier: MIT
 #
 # nslanes-helper – the root part of nslanes: tunnels in network namespaces, programs in them, proxies
@@ -26,6 +26,8 @@
 # it: a watcher (reap, a transient unit) waits for processes that end later. A permanent one is enabled.
 #
 # Errors of the helper itself end with exit status 125, so that nslanes can tell them from the program's own.
+#
+# The interpreter is /bin/bash, never "env bash": sudo without secure_path would keep the caller's PATH.
 set -euo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH LC_ALL=C
@@ -40,7 +42,9 @@ settings_file=/etc/nslanes/nslanes.conf
 run_dir=/run/nslanes             # root 0755; everything at run time lives here
 runs_dir=$run_dir/runs           # markers of running commands: <tunnel>.<PID>
 tmp_dir=$run_dir/tmp             # per-run files of -4/-6, self-test
-lock_file=$run_dir/lock
+lock_file=$runs_dir/.lock        # in a root-only directory: anyone who can open it could hold the lock
+paused_dir=$run_dir/paused       # proxies paused by "stop" (world-readable flags for nslanes; gone at reboot)
+owned_dir=$run_dir/owned         # namespaces nslanes created: <tunnel>; others of the same name are never touched
 dropin_dir=/etc/systemd/system   # the proxy's port: nslanes-proxy@TUNNEL.socket.d/port.conf
 name_re='^[a-z0-9][a-z0-9-]{0,11}$'    # the interface name wg-TUNNEL may have at most 15 characters
 nobody=65534                     # nobody/nogroup on Arch, Debian, Fedora
@@ -70,7 +74,7 @@ read_settings() {
                 done
                 ;;
             PROXY_PORT_BASE)
-                [[ $value =~ ^[0-9]{1,5}$ ]] && (( value >= 1 && value <= 65417 )) ||
+                [[ $value =~ ^[0-9]{1,5}$ ]] && (( 10#$value >= 1 && 10#$value <= 65417 )) ||
                     die "$settings_file: PROXY_PORT_BASE must be a port between 1 and 65417"
                 port_base=$((10#$value))
                 ;;
@@ -109,19 +113,25 @@ group_of() {
 }
 
 # --- unit-only subcommands -----------------------------------------------------------------------------------
-# The whole cgroup line must be the unit's own one: users cannot create cgroups under /system.slice, while
-# the last component alone could be imitated with systemd-run --user.
+# The real barrier is sudoers, which does not allow these subcommands. In addition the process must be the
+# unit's main or control process as the system manager sees it, and its cgroup line the unit's own one (the
+# last component alone could be imitated with systemd-run --user; a cgroup namespace can fake the whole line,
+# but not the PID systemd has recorded). Needs the unified cgroup hierarchy (cgroup v2).
 require_unit() {
-    local want=$1 cg
+    local want=$1 unit=${1##*/} cg main ctl
     cg=$(</proc/self/cgroup)
-    [[ $cg == "0::$want" ]] || die "this subcommand runs only from its own unit (${want##*/})"
+    # without NOTIFY_SOCKET: systemctl would send it messages that systemd refuses (and logs) from a child
+    main=$(env -u NOTIFY_SOCKET systemctl show -P MainPID "$unit" 2>/dev/null) || main=
+    ctl=$(env -u NOTIFY_SOCKET systemctl show -P ControlPID "$unit" 2>/dev/null) || ctl=
+    [[ $cg == "0::$want" && ( $$ == "$main" || $$ == "$ctl" ) ]] ||
+        die "this subcommand runs only from its own unit ($unit)"
 }
 tunnel_cgroup() { echo "/system.slice/system-nslanes.slice/nslanes@$1.service"; }
 proxy_cgroup()  { printf '%s\n' '/system.slice/system-nslanes\x2dproxy.slice/'"nslanes-proxy@$1.service"; }
 reap_cgroup()   { echo "/system.slice/nslanes-reap-$1.service"; }
 
 # --- locking, markers, watcher -------------------------------------------------------------------------------
-prepare_run_dir() { install -d -m 0755 "$run_dir"; install -d -m 0700 "$runs_dir" "$tmp_dir"; }
+prepare_run_dir() { install -d -m 0755 "$run_dir" "$paused_dir"; install -d -m 0700 "$runs_dir" "$tmp_dir" "$owned_dir"; }
 lock()   { prepare_run_dir; exec {lock_fd}>"$lock_file"; flock "$lock_fd"; }
 unlock() { exec {lock_fd}>&-; }
 
@@ -171,7 +181,7 @@ start_reaper() {
 # A running tunnel of the same exclusive group goes down first unless something runs in it; with "permanent"
 # the others of the group also stop being permanent (they would all start at boot).
 bring_up() {
-    local name=$1 permanent=${2:-} group other
+    local name=$1 permanent=${2:-} group other msg
     err=
     group=$(group_of "$name")
     if [[ -n $group ]]; then
@@ -188,7 +198,9 @@ bring_up() {
     fi
     if ! systemctl -q is-active "nslanes@$name.service"; then
         if ! systemctl start "nslanes@$name.service"; then
-            err="tunnel $name failed to come up (journalctl -u nslanes@$name)"
+            # the reason, when the helper gave one in the unit
+            msg=$(journalctl -q -o cat -n 5 -u "nslanes@$name.service" 2>/dev/null | sed -n 's/^nslanes: //p' | tail -n 1)
+            err="tunnel $name failed to come up${msg:+: $msg} (journalctl -u nslanes@$name)"
             return 1
         fi
     fi
@@ -223,6 +235,7 @@ table inet nslanes {
         type filter hook output priority filter; policy accept;
         meta skuid $nobody ip daddr 127.0.0.1 tcp dport 1080 accept
         meta skuid $nobody ip saddr 127.0.0.1 tcp sport 1080 accept
+        meta skuid $nobody oifname "lo" meta l4proto tcp reject with tcp reset
         meta skuid $nobody oifname "lo" reject
     }
 }
@@ -231,7 +244,7 @@ EOF
 nft_ensure() {
     command -v nft >/dev/null || return 1
     # an older version of the rules is replaced
-    if [[ $(ip netns exec "$1" nft list table inet nslanes 2>/dev/null) == *'oifname "lo" reject'* ]]; then
+    if [[ $(ip netns exec "$1" nft list table inet nslanes 2>/dev/null) == *'reject with tcp reset'* ]]; then
         return 0
     fi
     ip netns exec "$1" nft delete table inet nslanes 2>/dev/null || true
@@ -249,7 +262,12 @@ tunnel_up() {
     read -ra mtu <<<"$(interface_values mtu "$conf")"
     (( ${#addrs[@]} )) || die "$conf: Address is missing"
 
-    tunnel_down "$name" 2>/dev/null    # leftovers of an unfinished run
+    # leftovers of an unfinished run of nslanes go; objects of the same name that nslanes did not create stay
+    tunnel_down "$name"
+    [[ ! -e /run/netns/$name ]] || die "a network namespace $name exists already – remove it (ip netns delete $name) or rename the tunnel"
+    ! ip link show "$iface" >/dev/null 2>&1 || die "an interface $iface exists already in the main network – remove it or rename the tunnel"
+    prepare_run_dir
+    : >"$owned_dir/$name"
     ip netns add "$name"
     ip -n "$name" link set lo up
     # ping without root: a new namespace allows unprivileged ICMP sockets to nobody – copy the main network's
@@ -300,12 +318,15 @@ tunnel_up() {
     fi
 }
 
+# Removes the tunnel only when nslanes created it (its mark in /run/nslanes/owned)
 tunnel_down() {
     local name=$1 iface=wg-$1
+    [[ -e $owned_dir/$name ]] || return 0
     ip -n "$name" link delete "$iface" 2>/dev/null || true    # programs inside lose the network at once
-    ip link delete "$iface" 2>/dev/null || true               # leftover of an unfinished start
+    ip link delete "$iface" 2>/dev/null || true               # an unfinished start: still in the main network
     ip netns delete "$name" 2>/dev/null || true
     rm -rf "/etc/netns/$name"
+    rm -f "$owned_dir/$name"
 }
 
 # --- -4 / -6 -------------------------------------------------------------------------------------------------
@@ -404,6 +425,10 @@ proxy_port() {
     sed -n 's/^ListenStream=127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$f" | head -n 1
 }
 proxy_enabled() { systemctl -q is-enabled "nslanes-proxy@$1.socket" 2>/dev/null; }
+# "stop" pauses the proxy: its socket keeps the port (so that no other local user can take it over while
+# programs still point at it), but connections are closed instead of bringing the tunnel back up
+proxy_pause()  { prepare_run_dir; : >"$paused_dir/$1"; systemctl stop "nslanes-proxy@$1.service" 2>/dev/null || true; }
+proxy_resume() { rm -f "$paused_dir/$1"; }
 
 # The first port from PROXY_PORT_BASE that no other tunnel has and nothing listens on
 proxy_free_port() {
@@ -445,12 +470,14 @@ proxy_on() {
         mv -f "$dropin.tmp" "$dropin"
         systemctl daemon-reload
     fi
+    proxy_resume "$name"
     systemctl reset-failed "nslanes-proxy@$name.socket" 2>/dev/null || true
     systemctl enable -q --now "nslanes-proxy@$name.socket" ||
         die "the proxy for $name did not start, is port $port taken? (journalctl -u nslanes-proxy@$name.socket)"
 }
 
 proxy_off() {
+    proxy_resume "$1"
     systemctl disable -q --now "nslanes-proxy@$1.socket" 2>/dev/null || true
     systemctl stop "nslanes-proxy@$1.service" 2>/dev/null || true
 }
@@ -464,7 +491,9 @@ proxy_serve() {
     local name=$1 proxyd_bin i pid marker
     local drop=(setpriv --reuid="$nobody" --regid="$nobody" --clear-groups --no-new-privs --)
     proxyd_bin=$(proxyd) || die "systemd-socket-proxyd is not installed"
-    if ! command -v microsocks >/dev/null; then
+    if [[ -e $paused_dir/$name ]]; then
+        warn "the proxy is paused (the tunnel was stopped; nslanes start resumes it) – closing connections"
+    elif ! command -v microsocks >/dev/null; then
         warn "microsocks is not installed – closing connections"
     else
         lock
@@ -475,11 +504,18 @@ proxy_serve() {
             if ! nft_ensure "$name"; then
                 warn "nftables rules could not be loaded in $name – closing connections"
             else
-                # fd 3 (the listening socket) must not stay open in microsocks
-                ip netns exec "$name" "${drop[@]}" microsocks -q -i 127.0.0.1 -p 1080 3>&- </dev/null &
-                pid=$!
+                # fd 3 (the listening socket) must not stay open in microsocks. Older microsocks (before 1.0.4)
+                # has no -q: then its log (the targets of connections) goes nowhere instead of the journal.
+                if [[ $(microsocks -h 2>&1) == *' -q '* ]]; then
+                    ip netns exec "$name" "${drop[@]}" microsocks -q -i 127.0.0.1 -p 1080 3>&- </dev/null &
+                else
+                    ip netns exec "$name" "${drop[@]}" microsocks -i 127.0.0.1 -p 1080 3>&- </dev/null >/dev/null 2>&1 &
+                fi
+                pid=$!    # ip netns exec and setpriv exec, so this is microsocks itself
                 for (( i = 0; i < 100; i++ )); do
-                    if [[ -n $(ss -N "$name" -Hltn 'sport = :1080' 2>/dev/null) ]]; then
+                    # the listener must be this microsocks: a program in the tunnel could hold the port first
+                    # and would then receive everybody's proxy connections
+                    if [[ $(ss -N "$name" -Hltnp 'sport = :1080' 2>/dev/null) == *"pid=$pid,"* ]]; then
                         exec nsenter --net="/run/netns/$name" -- "${drop[@]}" "$proxyd_bin" --exit-idle-time=5min 127.0.0.1:1080
                     fi
                     kill -0 "$pid" 2>/dev/null || break
@@ -487,7 +523,7 @@ proxy_serve() {
                 done
                 kill -TERM "$pid" 2>/dev/null || true
                 wait "$pid" 2>/dev/null || true
-                warn "microsocks did not start listening in $name – closing connections"
+                warn "microsocks did not start listening in $name (is port 1080 there taken?) – closing connections"
             fi
             rm -f "$marker"
             start_reaper "$name"
@@ -588,17 +624,19 @@ case $cmd in
         case $cmd in
             start)
                 bring_up "$1" || die "$err"
+                proxy_resume "$1"
                 ! proxy_enabled "$1" || systemctl start "$socket"
                 unlock
                 start_reaper "$1"
                 ;;
             # the proxy pauses too, otherwise its next connection would bring the tunnel straight back up
             stop)
-                systemctl stop "$socket" 2>/dev/null || true
+                ! proxy_enabled "$1" || proxy_pause "$1"
                 systemctl stop "$unit"
                 ;;
             enable)
                 bring_up "$1" permanent || die "$err"
+                proxy_resume "$1"
                 systemctl enable -q "$unit"
                 ! proxy_enabled "$1" || systemctl start "$socket"
                 ;;
