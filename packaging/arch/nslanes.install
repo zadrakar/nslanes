@@ -1,0 +1,5 @@
+post_install() {
+    echo ">>> nslanes: add the users who may use it to the group nslanes, then they log in again:"
+    echo ">>>   usermod -aG nslanes USER"
+    echo ">>> Tunnels go to /etc/nslanes/tunnels/NAME.conf (WireGuard, wg-quick format)."
+}

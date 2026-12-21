@@ -1,0 +1,39 @@
+# Maintainer: Karel Zadražil <53155706+zadrakar at users dot noreply dot github dot com>
+#
+# Builds the package from the local git clone this file lives in (for testing and for machines that track the
+# clone). The AUR package builds from the release tarball instead.
+pkgname=nslanes
+pkgver=0.0.0
+pkgrel=1
+pkgdesc='Per-program VPN tunnels in Linux network namespaces'
+arch=(any)
+url='https://github.com/zadrakar/nslanes'
+license=(MIT)
+depends=(bash iproute2 util-linux systemd sudo)
+optdepends=('wireguard-tools: WireGuard tunnels'
+            'microsocks: SOCKS5 proxy'
+            'nftables: SOCKS5 proxy'
+            'libnotify: errors as notifications when started without a terminal'
+            'firefox: Firefox in a tunnel'
+            'zsh: completion'
+            'bash-completion: completion')
+makedepends=(git)
+backup=(etc/nslanes/nslanes.conf etc/sudoers.d/50-nslanes)
+install=nslanes.install
+source=("nslanes::git+file://$(realpath "$startdir/../..")")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd nslanes
+    if git describe --tags --long >/dev/null 2>&1; then
+        git describe --tags --long | sed 's/^v//; s/-\([0-9]*\)-g/.r\1.g/'
+    else
+        printf '0.0.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+    fi
+}
+
+package() {
+    cd nslanes
+    make DESTDIR="$pkgdir" PREFIX=/usr LIBEXECDIR=/usr/lib/nslanes VERSION="$pkgver" install-files
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
