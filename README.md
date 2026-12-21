@@ -1,0 +1,236 @@
+# nslanes – per-program VPN tunnels in Linux network namespaces
+
+nslanes runs chosen programs through VPN tunnels while the rest of the machine keeps its normal network. Every
+tunnel lives in its own network namespace, several can run at once, and each program picks its lane:
+
+```bash
+nslanes warp firefox                  # a separate Firefox profile through Cloudflare WARP
+nslanes proton-nl                     # a shell; whatever you start from it goes through the tunnel
+nslanes -4 warp curl https://…        # this program uses only IPv4 (-6: only IPv6)
+nslanes --proxy warp on               # a SOCKS5 proxy into warp on 127.0.0.1, for programs that stay outside
+nslanes                               # live overview of the tunnels; Enter on one offers its actions
+```
+
+Tunnels are WireGuard (wg-quick configuration files as providers export them). OpenVPN support is planned
+for version 0.2.0.
+
+## Why it exists
+
+The author wanted a second Firefox and single programs (a download manager) to go through free VPNs
+(Cloudflare WARP, Proton) – each through a different one, some at the same time – while the rest of the machine
+keeps its normal network, Tailscale and a home WireGuard hub untouched. Existing tools either change the main
+network (veth pairs, NAT, firewall rules: vopono, VPN containers) or only create the namespace and leave
+everything else to the user (dadevel/wg-netns, namespaced-openvpn).
+
+## What makes it different
+
+- **The main network is not touched:** no veth, NAT, `ip_forward`, iptables/nftables rules or policy routing
+  there – it coexists with Tailscale, other WireGuard tunnels and Docker.
+- **Kill switch by construction:** the namespace contains only `lo` and the tunnel device; the encrypted
+  socket stays outside. A tunnel that goes down leaves its programs without any network.
+- **Several tunnels at once,** chosen per program. Tunnels **on demand** (up with the first program, down after
+  the last one, also waiting for processes that linger) or **permanent**.
+- **A SOCKS5 proxy per tunnel** on localhost for programs that must stay in the main network or use several
+  tunnels at once. It brings an on-demand tunnel up at the first connection (socket activation) and lets it
+  go down when idle.
+- **IPv4-only or IPv6-only per program** (`-4`, `-6`) without changing the tunnel – for sites that misbehave
+  over one family.
+- **Exclusive groups** for providers that allow one connection per account (free Proton).
+- **Firefox integration:** its own profile in the tunnel, guarded against running in two places (otherwise a
+  new window could open in an instance outside the tunnel).
+- **A live terminal menu** with the state of every tunnel, its programs and proxy.
+- **Small and auditable:** bash, iproute2, util-linux and systemd; configurations exactly as providers export
+  them (wgcf, Proton's WireGuard downloads).
+
+## Quick start
+
+```bash
+git clone https://github.com/zadrakar/nslanes && cd nslanes
+sudo make install                                   # to /usr/local; or the AUR package nslanes
+sudo usermod -aG nslanes "$USER"                    # then log in again (a reboot is simplest)
+sudo install -m 600 ~/Downloads/NL-FREE-1.conf /etc/nslanes/tunnels/proton-nl.conf
+nslanes proton-nl curl https://ipinfo.io
+```
+
+### Requirements
+
+- Linux with systemd (tested with 262), bash ≥ 5, iproute2, util-linux, sudo.
+- `wireguard-tools` (`wg`, `wg-quick strip`) and the WireGuard kernel module (in Linux since 5.6).
+- For the proxy: `microsocks`, `nftables`, `systemd-socket-proxyd` (part of systemd).
+- Optional: `libnotify` (errors as notifications when started from a launcher), Firefox, zsh or
+  bash-completion for completion.
+- `-4`/`-6` are optional and need more (see below); nslanes checks them on each machine.
+- Building: `make`, `git` (for the version; or `make VERSION=x.y.z`).
+
+Tested on Arch Linux. Firefox from a snap (Ubuntu's default) or Flatpak and systems with SELinux or AppArmor
+policies are not tested.
+
+### Tunnels
+
+A tunnel is `/etc/nslanes/tunnels/NAME.conf` (root, mode 600) in wg-quick format. `Address`, `DNS` and `MTU`
+are used; `PreUp`, `PostUp`, `Table` and similar wg-quick extensions are ignored. A name has at most 12
+characters: lowercase letters, digits and dashes.
+
+```bash
+# Cloudflare WARP through wgcf (keep its account file private)
+wgcf register && wgcf generate
+sudo install -m 600 wgcf-profile.conf /etc/nslanes/tunnels/warp.conf
+
+# Proton: account.protonvpn.com → Downloads → WireGuard configuration
+sudo install -m 600 ~/Downloads/NL-FREE-1.conf /etc/nslanes/tunnels/proton-nl.conf
+```
+
+## Usage
+
+```bash
+nslanes                                 # live list of the tunnels (in a pipe: a plain overview)
+nslanes TUNNEL                          # a shell in the tunnel (NSLANES_TUNNEL says which one)
+nslanes TUNNEL COMMAND …                # a command in the tunnel, arguments unchanged
+nslanes TUNNEL firefox …                # Firefox with the profile "nslanes"
+nslanes -4|-6 TUNNEL …                  # the program uses only IPv4 / only IPv6 (NSLANES_IP=4 or 6)
+nslanes --proxy                         # the proxies that are on, with their ports and state
+nslanes --proxy TUNNEL on|off           # a SOCKS5 proxy into the tunnel on 127.0.0.1:PORT
+nslanes --version                       # versions, and whether -4/-6 work here
+nslanes warp curl -s https://www.cloudflare.com/cdn-cgi/trace    # check: warp=on
+```
+
+- **The menu** (`nslanes` in a terminal) shows each tunnel's state (up / down), mode (permanent / on demand),
+  proxy and the programs running in it, refreshed every 2 s. Enter on a tunnel offers what makes sense now:
+  *start* / *stop* (stopping takes the network away from its programs), *stop+end* and *end* (end the programs:
+  TERM, after 5 s KILL), *permanent* / *on-demand*, *proxy-on* / *proxy-off*, *shell*, *firefox*.
+- **On demand or permanent:** an on-demand tunnel comes up with the first program and goes down once nothing
+  runs in it; a short-lived unit `nslanes-reap-TUNNEL` waits for processes that end later (Firefox). A
+  permanent tunnel (*permanent* in the menu, or `systemctl enable nslanes@TUNNEL`) runs from boot.
+- **Firefox:** without a profile argument nslanes adds `-P nslanes` and creates that profile on first use.
+  `NSLANES_FIREFOX_PROFILE=default-release` takes your normal profile into the tunnel instead; `-P NAME` or
+  `--profile PATH` are respected. Every profile is checked: when it already runs elsewhere (outside any tunnel,
+  or in another one), nslanes refuses – Firefox would only open a new window in the running instance, outside
+  the tunnel you asked for. Into its own profile nslanes writes the preference
+  `widget.disable-workspace-management = true` (`user.js`): otherwise Firefox may restore the window to another
+  workspace, where it seems to flash and vanish.
+- **Only IPv4 or only IPv6** applies to the program started, not to the tunnel: other programs in it keep both
+  families. The program gets a seccomp filter (`setpriv --seccomp-filter`) that refuses sockets of the other
+  family with `EAFNOSUPPORT`, so it falls back to the allowed family at once, and its own `/etc/resolv.conf`
+  with only the DNS servers of that family. Because of `no_new_privs`, `sudo` and setuid programs do not work
+  in such a program or shell. It is not a sandbox: `io_uring` or 32-bit programs get around it.
+  It needs x86_64 or aarch64, util-linux with `setpriv --seccomp-filter`, seccomp in the kernel, and
+  permission to bind-mount over `/etc/resolv.conf` in the namespace. The helper tests all that once per boot
+  in a throwaway namespace; where it fails, `-4`/`-6` are refused with the reason and everything else works.
+- Started without a terminal (a launcher, a panel), errors show up as notifications.
+
+## Proxy
+
+For a program that cannot run in a tunnel itself, or should use several tunnels at once – a download manager
+spreading downloads over several VPNs gets each tunnel as a SOCKS5 proxy. A process lives in one network
+namespace only, which is why it takes proxies.
+
+```bash
+nslanes --proxy warp on        # proxy for warp: socks5://127.0.0.1:1081
+nslanes --proxy                # warp  socks5://127.0.0.1:1081  listening
+curl -x socks5h://127.0.0.1:1081 https://www.cloudflare.com/cdn-cgi/trace    # warp=on
+nslanes --proxy warp off
+```
+
+- **How:** the first *on* picks a free port (from 1081) and keeps it in
+  `/etc/systemd/system/nslanes-proxy@TUNNEL.socket.d/port.conf`, also after *off*. Systemd listens on
+  `127.0.0.1:PORT` in the main network (`nslanes-proxy@TUNNEL.socket`). The first connection starts
+  `nslanes-proxy@TUNNEL.service`: the helper brings the tunnel up, starts `microsocks` inside it as `nobody`
+  on the tunnel's `127.0.0.1:1080` and turns into `systemd-socket-proxyd` inside the tunnel, which hands it the
+  connections from the socket still listening in the main network. No veth, NAT or firewall rule in the main
+  network.
+- **Up and down:** five minutes after the last connection the proxy ends and an on-demand tunnel goes down;
+  the next connection brings it up again. *on* lasts across reboots. *stop* pauses the proxy too (otherwise
+  its next connection would bring the tunnel straight back); *start* or a reboot resumes it.
+- **Kill switch:** microsocks runs in the namespace, so it has no way out when the tunnel is down. It
+  resolves names through the tunnel's DNS – let the client send names (`socks5h://` in curl).
+- **When the tunnel cannot come up** (another tunnel of its exclusive group is in use), the proxy closes
+  connections at once, so the program tries another proxy; after 10 s without a connection it tries again.
+- **Who can use it:** any program of any local user (127.0.0.1, no password); nothing outside the machine.
+
+## Settings
+
+`/etc/nslanes/nslanes.conf` (`KEY=value` lines, read but never executed; an example is installed the first
+time):
+
+```bash
+EXCLUSIVE="proton"      # tunnels proton-* run one at a time (free Proton allows one connection)
+PROXY_PORT_BASE=1081    # the first port tried for a new proxy
+```
+
+With `EXCLUSIVE`, starting `proton-pl` takes a running `proton-nl` down – or is refused while programs run in
+it. Making one permanent makes the others of the group on demand.
+
+## How it works
+
+- **The tunnel:** `nslanes@TUNNEL.service` runs `nslanes-helper up`, which creates the WireGuard interface
+  `wg-TUNNEL` in the main network and moves it into the namespace `TUNNEL` (the recipe from
+  [wireguard.com/netns](https://www.wireguard.com/netns/)). Its UDP socket stays in the main network, so
+  encrypted packets take the normal way (Wi-Fi roaming included), but programs in the namespace see only the
+  tunnel. Routes come from `AllowedIPs`, like wg-quick.
+- **DNS:** each namespace has `/etc/netns/TUNNEL/resolv.conf` (from `DNS =`) and an `nsswitch.conf` without
+  `resolve` and `mdns`, which would ask outside the tunnel; `ip netns exec` puts them in place of the files in
+  `/etc`.
+- **ping** works in the tunnel: the namespace gets the main network's `net.ipv4.ping_group_range`.
+- **Root work:** only root may enter a namespace. `nslanes` calls `nslanes-helper` through sudo (members of the
+  group `nslanes`, `/etc/sudoers.d/50-nslanes`, only the user subcommands); the helper enters the namespace and
+  switches back to the calling user before running the program. The environment (DISPLAY, D-Bus …) goes
+  through a file in `$XDG_RUNTIME_DIR`, read by the program's side only, so it does not show up in `ps`.
+- **Files at run time** live in `/run/nslanes/` (markers of running programs, a lock, the `-4/-6` files and
+  self-test result).
+
+| Installed file | What it does |
+|---|---|
+| `bin/nslanes` | the user command and menu |
+| `libexec/nslanes-helper` | the root part: tunnels, running programs, proxies, self-test |
+| `nslanes@.service` | one tunnel |
+| `nslanes-proxy@.socket`, `nslanes-proxy@.service` | the SOCKS5 proxy of a tunnel |
+| `/etc/sudoers.d/50-nslanes` | the group `nslanes` may run the helper's user subcommands |
+| `sysusers.d/nslanes.conf`, `tmpfiles.d/nslanes.conf` | the group, `/etc/nslanes/tunnels`, `/run/nslanes` |
+| `share/zsh/site-functions/_nslanes`, `share/bash-completion/completions/nslanes` | completion |
+
+## Security notes
+
+- **Membership of the group `nslanes` is control over all tunnels:** a member can start and stop any tunnel
+  (cutting other users' programs off) and open proxies that every local user can use.
+- The overview shows the programs of **all** users in a tunnel (`ip netns pids`), so members see other users'
+  process names there.
+- The proxy is open to every local user (127.0.0.1, no password). It can reach the internet through the
+  tunnel only: an nftables table inside the tunnel's namespace stops the proxy (uid `nobody`) from reaching
+  the namespace's own addresses, so services that programs in the tunnel bind to localhost stay private.
+- The helper never runs a program as root, accepts only configured tunnel names, takes no paths or
+  environment from the caller, and refuses its unit-only subcommands outside their own systemd units.
+- A namespace separates the network only; it is not a sandbox. Programs still see your files and desktop.
+
+Report vulnerabilities privately – see [SECURITY.md](SECURITY.md).
+
+## Limits
+
+- When a program hands work to something running outside the tunnel (a link opened through `xdg-open` in your
+  main browser), that work goes outside the tunnel.
+- Systemd is required; there is no rootless mode.
+
+## Debugging
+
+```bash
+systemctl status nslanes@warp nslanes-proxy@warp.socket nslanes-proxy@warp
+journalctl -u nslanes@warp -u nslanes-proxy@warp -u nslanes-reap-warp
+sudo ip netns exec warp wg show
+```
+
+## Uninstall
+
+```bash
+sudo make uninstall      # keeps /etc/nslanes, proxy ports and the group
+```
+
+Then, if wanted: `sudo rm -r /etc/nslanes /etc/systemd/system/nslanes-proxy@*.socket.d`,
+`sudo groupdel nslanes`.
+
+## Releasing
+
+Tag `vX.Y.Z` and push it; in the AUR clone: update `pkgver`, `updpkgsums`, `makepkg --printsrcinfo > .SRCINFO`,
+build in a clean chroot (`pkgctl build`), push.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
