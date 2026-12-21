@@ -223,14 +223,18 @@ table inet nslanes {
         type filter hook output priority filter; policy accept;
         meta skuid $nobody ip daddr 127.0.0.1 tcp dport 1080 accept
         meta skuid $nobody ip saddr 127.0.0.1 tcp sport 1080 accept
-        meta skuid $nobody oifname "lo" drop
+        meta skuid $nobody oifname "lo" reject
     }
 }
 EOF
 }
 nft_ensure() {
     command -v nft >/dev/null || return 1
-    ip netns exec "$1" nft list table inet nslanes >/dev/null 2>&1 && return 0
+    # an older version of the rules is replaced
+    if [[ $(ip netns exec "$1" nft list table inet nslanes 2>/dev/null) == *'oifname "lo" reject'* ]]; then
+        return 0
+    fi
+    ip netns exec "$1" nft delete table inet nslanes 2>/dev/null || true
     nft_rules | ip netns exec "$1" nft -f -
 }
 
