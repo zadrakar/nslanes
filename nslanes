@@ -68,8 +68,8 @@ check_helper() {
     [[ -z $helper_api ]] || return 0
     [[ -x $helper ]] || die "$helper is missing – nslanes is not installed completely"
     if ! out=$(sudo -n "$helper" --version 2>/dev/null); then
-        if ! id -nG | tr ' ' '\n' | grep -qx nslanes; then
-            if getent group nslanes | cut -d: -f4 | tr ',' '\n' | grep -qx "$(id -un)"; then
+        if [[ " $(id -nG) " != *" nslanes "* ]]; then
+            if [[ ",$(getent group nslanes | cut -d: -f4)," == *",$(id -un),"* ]]; then
                 die "you were added to the group nslanes, but this session started before – log in again"
             fi
             die "you are not in the group nslanes (sudo usermod -aG nslanes $(id -un), then log in again)"
@@ -104,7 +104,7 @@ proxy_state() {
     if systemctl -q is-active "nslanes-proxy@$1.service"; then
         # without the tunnel the proxy only closes connections (its target is the non-existent no-tunnel.sock)
         pid=$(systemctl show -P MainPID "nslanes-proxy@$1.service")
-        if tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q 'no-tunnel\.sock'; then st=closing; else st=active; fi
+        if [[ $(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) == *no-tunnel.sock* ]]; then st=closing; else st=active; fi
     else
         st=$(systemctl is-active "nslanes-proxy@$1.socket" 2>/dev/null) || true
         case $st in active) st=listening ;; failed) ;; *) st=paused ;; esac
@@ -239,7 +239,7 @@ draw_main() {
 tunnel_menu() {
     local t=$1 sel=0 key up perm progs out i s items descs proxy port pst
     while :; do
-        up= perm= items=() descs=()
+        up='' perm='' items=() descs=()
         is_up "$t" && up=1
         is_permanent "$t" && perm=1
         progs=$(programs_in "$t")
@@ -548,9 +548,11 @@ if [[ -t 2 ]]; then
 else
     errfile=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/nslanes-err.XXXXXX")
     sudo -n "$helper" run ${family:+"-$family"} "$tunnel" "$self" --inside "$envfile" "$@" 2>"$errfile" || rc=$?
-    cat -- "$errfile" >&2
-    if (( rc == 125 )); then
-        die "$(tail -n 1 -- "$errfile")"
+    if (( rc == 125 )); then    # the helper's own error: its last line, once, also as a notification
+        head -n -1 -- "$errfile" >&2
+        msg=$(tail -n 1 -- "$errfile")
+        die "${msg#nslanes: }"
     fi
+    cat -- "$errfile" >&2
 fi
 exit "$rc"

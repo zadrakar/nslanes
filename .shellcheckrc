@@ -1,0 +1,2 @@
+# A && B || C is used on purpose where C (a message) may follow either; tr with repeated characters is intended
+disable=SC2015,SC2020

@@ -117,11 +117,11 @@ require_unit() {
     [[ $cg == "0::$want" ]] || die "this subcommand runs only from its own unit (${want##*/})"
 }
 tunnel_cgroup() { echo "/system.slice/system-nslanes.slice/nslanes@$1.service"; }
-proxy_cgroup()  { echo '/system.slice/system-nslanes\x2dproxy.slice/'"nslanes-proxy@$1.service"; }
+proxy_cgroup()  { printf '%s\n' '/system.slice/system-nslanes\x2dproxy.slice/'"nslanes-proxy@$1.service"; }
 reap_cgroup()   { echo "/system.slice/nslanes-reap-$1.service"; }
 
 # --- locking, markers, watcher -------------------------------------------------------------------------------
-prepare_run_dir() { mkdir -p -m 0755 "$run_dir"; mkdir -p -m 0700 "$runs_dir" "$tmp_dir"; }
+prepare_run_dir() { install -d -m 0755 "$run_dir"; install -d -m 0700 "$runs_dir" "$tmp_dir"; }
 lock()   { prepare_run_dir; exec {lock_fd}>"$lock_file"; flock "$lock_fd"; }
 unlock() { exec {lock_fd}>&-; }
 
@@ -180,7 +180,7 @@ bring_up() {
             [[ -z $permanent ]] || systemctl disable -q "nslanes@$other.service" 2>/dev/null || true
             systemctl -q is-active "nslanes@$other.service" || continue
             if in_use "$other"; then
-                err="tunnel $other is running with programs in it – end them first (EXCLUSIVE=\"$group\")"
+                err="tunnel $other is in use (programs or its proxy) and only one $group-* tunnel can run – end them first"
                 return 1
             fi
             systemctl stop "nslanes@$other.service"
@@ -360,7 +360,7 @@ family_selftest() {
         x86_64|aarch64) ;;
         *) echo "the architecture $(uname -m) is not supported"; return 0 ;;
     esac
-    setpriv --help 2>&1 | grep -q -- --seccomp-filter || { echo "setpriv has no --seccomp-filter (util-linux too old)"; return 0; }
+    [[ $(setpriv --help 2>&1) == *--seccomp-filter* ]] || { echo "setpriv has no --seccomp-filter (util-linux too old)"; return 0; }
     if [[ $f == 6 && ! -e /proc/net/if_inet6 ]]; then
         echo "the kernel has no IPv6"
         return 0
@@ -410,7 +410,7 @@ proxy_free_port() {
     done
     for (( p = port_base; p < port_base + 119; p++ )); do
         [[ $taken == *" $p "* ]] && continue
-        ss -Hltn "sport = :$p" | grep -q . && continue
+        [[ -n $(ss -Hltn "sport = :$p") ]] && continue
         echo "$p"
         return 0
     done
@@ -458,7 +458,7 @@ proxy_off() {
 # stays in the main network and closes connections (its target does not exist) until 10 s pass without one.
 proxy_serve() {
     local name=$1 proxyd_bin i pid marker
-    local drop=(setpriv --reuid=$nobody --regid=$nobody --clear-groups --no-new-privs --)
+    local drop=(setpriv --reuid="$nobody" --regid="$nobody" --clear-groups --no-new-privs --)
     proxyd_bin=$(proxyd) || die "systemd-socket-proxyd is not installed"
     if ! command -v microsocks >/dev/null; then
         warn "microsocks is not installed – closing connections"
@@ -475,7 +475,7 @@ proxy_serve() {
                 ip netns exec "$name" "${drop[@]}" microsocks -q -i 127.0.0.1 -p 1080 3>&- </dev/null &
                 pid=$!
                 for (( i = 0; i < 100; i++ )); do
-                    if ss -N "$name" -Hltn 'sport = :1080' 2>/dev/null | grep -q .; then
+                    if [[ -n $(ss -N "$name" -Hltn 'sport = :1080' 2>/dev/null) ]]; then
                         exec nsenter --net="/run/netns/$name" -- "${drop[@]}" "$proxyd_bin" --exit-idle-time=5min 127.0.0.1:1080
                     fi
                     kill -0 "$pid" 2>/dev/null || break
@@ -496,7 +496,7 @@ proxy_serve() {
 }
 
 # --- run -----------------------------------------------------------------------------------------------------
-marker= files=()
+marker='' files=()
 run_cleanup() {
     [[ -z $marker ]] || rm -f "$marker"
     (( ${#files[@]} == 0 )) || rm -f "${files[@]}"
@@ -504,7 +504,7 @@ run_cleanup() {
 }
 
 run_cmd() {
-    local family= uid=${SUDO_UID:-} gid=${SUDO_GID:-} status wrap=() limit=() rc=0
+    local family='' uid=${SUDO_UID:-} gid=${SUDO_GID:-} status wrap=() limit=() rc=0
     case ${1:-} in
         -4|-6) family=${1#-}; shift ;;
     esac
@@ -529,7 +529,7 @@ run_cmd() {
     unlock
 
     if [[ -n $family ]]; then
-        ip -n "$name" -"$family" address show scope global | grep -q . || die "tunnel $name has no IPv$family address"
+        [[ -n $(ip -n "$name" -"$family" address show scope global) ]] || die "tunnel $name has no IPv$family address"
         files=("$tmp_dir/$name.$$.bpf")
         seccomp_filter "$family" >"${files[0]}"
         chmod 644 "${files[0]}"
