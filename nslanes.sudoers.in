@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+# nslanes: members of the group nslanes run the helper's user subcommands without a password. The helper enters
+# the tunnel and switches back to the calling user before running anything; it accepts only configured tunnels.
+# Subcommands meant for its own systemd units are not reachable from here.
+%nslanes ALL=(root) NOPASSWD: @HELPER@ run *, @HELPER@ start *, @HELPER@ stop *, \
+    @HELPER@ enable *, @HELPER@ disable *, @HELPER@ proxy-on *, @HELPER@ proxy-off *, \
+    @HELPER@ list, @HELPER@ selftest, @HELPER@ --version

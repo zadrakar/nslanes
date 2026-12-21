@@ -1,0 +1,45 @@
+#compdef nslanes
+# SPDX-License-Identifier: MIT
+# zsh completion for nslanes: the options, the tunnel name (with its state), then the command and its own
+# arguments, as if written without "nslanes [-4|-6] TUNNEL" (like sudo); nslanes --proxy TUNNEL on|off.
+
+local -a tunnels opts
+local i=2
+
+_nslanes_tunnels() {
+    local t state
+    for t in ${(f)"$(nslanes --list 2>/dev/null)"}; do
+        if systemctl -q is-active "nslanes@$t"; then state=up; else state=down; fi
+        if systemctl -q is-enabled "nslanes-proxy@$t.socket" 2>/dev/null; then state+=", proxy on"; fi
+        tunnels+=("$t:$state")
+    done
+    _describe -t tunnels tunnel tunnels
+}
+
+if [[ ${words[2]} == --proxy ]]; then
+    case $CURRENT in
+        3) _nslanes_tunnels ;;
+        4) opts=('on:SOCKS5 proxy on 127.0.0.1, also after reboot' 'off:switch the proxy off'); _describe -t actions action opts ;;
+    esac
+    return
+fi
+
+# the options before the tunnel
+while (( i < CURRENT )) && [[ ${words[i]} == -* ]]; do
+    (( i++ ))
+done
+
+if (( CURRENT == i )); then
+    if [[ $PREFIX == -* ]]; then
+        opts=('-4:only IPv4' '-6:only IPv6' '--ipv4:only IPv4' '--ipv6:only IPv6' '--help:usage')
+        (( CURRENT == 2 )) && opts+=('--proxy:SOCKS5 proxy into a tunnel (list, or TUNNEL on|off)'
+                                    '--list:names of the tunnels' '--version:versions, whether -4/-6 work')
+        _describe -t options option opts
+        return
+    fi
+    _nslanes_tunnels
+else
+    shift $i words
+    (( CURRENT -= i ))
+    _normal
+fi

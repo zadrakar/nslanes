@@ -1,0 +1,9 @@
+# nslanes settings: KEY=value lines; this file is read, never run as a script.
+
+# Exclusive groups: space-separated prefixes. Tunnels named <prefix>-* run one at a time; starting one takes the
+# running one of the same group down (refused while programs run in it). For providers that allow a single
+# connection per account, e.g. free Proton with the tunnels proton-nl and proton-jp:
+#EXCLUSIVE="proton"
+
+# The first port tried for a new SOCKS5 proxy (the range is PROXY_PORT_BASE … PROXY_PORT_BASE+118).
+#PROXY_PORT_BASE=1081

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=nslanes tunnel %i in its own network namespace
+Documentation=https://github.com/zadrakar/nslanes
+# The endpoint is resolved at start, so the network and DNS are needed
+Wants=network-online.target nss-lookup.target
+After=network-online.target nss-lookup.target
+
+[Service]
+# The helper configures the tunnel and reports ready itself (exec systemd-notify), then the unit stays
+# active (exited) until it is stopped; ExecStopPost also cleans up after a failed start.
+Type=notify
+NotifyAccess=main
+RemainAfterExit=yes
+ExecStart=@LIBEXECDIR@/nslanes-helper up %i
+ExecStopPost=@LIBEXECDIR@/nslanes-helper down %i
+
+[Install]
+WantedBy=multi-user.target

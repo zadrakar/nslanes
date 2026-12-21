@@ -1,0 +1,646 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+#
+# nslanes-helper – the root part of nslanes: tunnels in network namespaces, programs in them, proxies
+#
+# Called by the user command nslanes through sudo (members of the group nslanes, see the sudoers file):
+#   run [-4|-6] TUNNEL COMMAND [ARGS...]   run a command in the tunnel as the calling user
+#   start|stop|enable|disable TUNNEL       bring a tunnel up or down, make it permanent or on demand
+#   proxy-on|proxy-off TUNNEL              the SOCKS5 proxy of a tunnel on 127.0.0.1
+#   list                                   the configured tunnels
+#   selftest                               whether -4/-6 work on this system
+#   --version                              "nslanes VERSION api N"
+# Called only from its own systemd units (refused anywhere else):
+#   up|down TUNNEL                         nslanes@TUNNEL.service
+#   proxy TUNNEL                           nslanes-proxy@TUNNEL.service
+#   reap-start TUNNEL                      nslanes-proxy@TUNNEL.service (ExecStopPost)
+#   reap TUNNEL                            nslanes-reap-TUNNEL.service (transient, started by the helper)
+#
+# A tunnel is /etc/nslanes/tunnels/TUNNEL.conf in wg-quick format. The WireGuard interface wg-TUNNEL is created
+# in the main network, where its UDP socket stays, and is then moved into the namespace TUNNEL, which contains
+# only lo and the tunnel: when the tunnel goes down, programs in it have no network at all. The main network is
+# never changed. DNS and nsswitch for the namespace live in /etc/netns/TUNNEL/, which ip netns exec puts in
+# place of the files in /etc.
+#
+# An on-demand tunnel comes up with the first program (or proxy connection) and goes down once nothing runs in
+# it: a watcher (reap, a transient unit) waits for processes that end later. A permanent one is enabled.
+#
+# Errors of the helper itself end with exit status 125, so that nslanes can tell them from the program's own.
+set -euo pipefail
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH LC_ALL=C
+umask 022
+
+VERSION='@VERSION@'
+API=1
+HELPER='@LIBEXECDIR@/nslanes-helper'
+
+conf_dir=/etc/nslanes/tunnels
+settings_file=/etc/nslanes/nslanes.conf
+run_dir=/run/nslanes             # root 0755; everything at run time lives here
+runs_dir=$run_dir/runs           # markers of running commands: <tunnel>.<PID>
+tmp_dir=$run_dir/tmp             # per-run files of -4/-6, self-test
+lock_file=$run_dir/lock
+dropin_dir=/etc/systemd/system   # the proxy's port: nslanes-proxy@TUNNEL.socket.d/port.conf
+name_re='^[a-z0-9][a-z0-9-]{0,11}$'    # the interface name wg-TUNNEL may have at most 15 characters
+nobody=65534                     # nobody/nogroup on Arch, Debian, Fedora
+
+die() { echo "nslanes: $*" >&2; exit 125; }
+warn() { echo "nslanes: $*" >&2; }
+
+# --- settings ------------------------------------------------------------------------------------------------
+# /etc/nslanes/nslanes.conf: KEY=value lines, read (never sourced); unknown keys are ignored.
+exclusive=() port_base=1081
+read_settings() {
+    local line key value
+    [[ -r $settings_file ]] || return 0
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%%#*}
+        [[ $line =~ ^[[:space:]]*([A-Z_]+)[[:space:]]*=[[:space:]]*(.*[^[:space:]]|)[[:space:]]*$ ]] || continue
+        key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+        if [[ $value =~ ^\"(.*)\"$ || $value =~ ^\'(.*)\'$ ]]; then
+            value=${BASH_REMATCH[1]}
+        fi
+        case $key in
+            EXCLUSIVE)
+                read -ra exclusive <<<"$value"
+                local p
+                for p in "${exclusive[@]}"; do
+                    [[ $p =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "$settings_file: invalid prefix in EXCLUSIVE: $p"
+                done
+                ;;
+            PROXY_PORT_BASE)
+                [[ $value =~ ^[0-9]{1,5}$ ]] && (( value >= 1 && value <= 65417 )) ||
+                    die "$settings_file: PROXY_PORT_BASE must be a port between 1 and 65417"
+                port_base=$((10#$value))
+                ;;
+        esac
+    done <"$settings_file"
+}
+
+# --- tunnels -------------------------------------------------------------------------------------------------
+tunnels() {
+    local f
+    for f in "$conf_dir"/*.conf; do
+        [[ -f $f ]] || continue
+        f=${f##*/}
+        f=${f%.conf}
+        if [[ $f =~ $name_re ]]; then
+            echo "$f"
+        fi
+    done
+}
+
+check_name() {
+    if ! [[ $1 =~ $name_re && -f $conf_dir/$1.conf ]]; then
+        die "unknown tunnel '$1' (available: $(tunnels | xargs))"
+    fi
+}
+
+# The exclusive group of a tunnel (the prefix from EXCLUSIVE it starts with), or nothing
+group_of() {
+    local p
+    for p in "${exclusive[@]}"; do
+        if [[ $1 == "$p"-* ]]; then
+            echo "$p"
+            return 0
+        fi
+    done
+}
+
+# --- unit-only subcommands -----------------------------------------------------------------------------------
+# The whole cgroup line must be the unit's own one: users cannot create cgroups under /system.slice, while
+# the last component alone could be imitated with systemd-run --user.
+require_unit() {
+    local want=$1 cg
+    cg=$(</proc/self/cgroup)
+    [[ $cg == "0::$want" ]] || die "this subcommand runs only from its own unit (${want##*/})"
+}
+tunnel_cgroup() { echo "/system.slice/system-nslanes.slice/nslanes@$1.service"; }
+proxy_cgroup()  { echo '/system.slice/system-nslanes\x2dproxy.slice/'"nslanes-proxy@$1.service"; }
+reap_cgroup()   { echo "/system.slice/nslanes-reap-$1.service"; }
+
+# --- locking, markers, watcher -------------------------------------------------------------------------------
+prepare_run_dir() { mkdir -p -m 0755 "$run_dir"; mkdir -p -m 0700 "$runs_dir" "$tmp_dir"; }
+lock()   { prepare_run_dir; exec {lock_fd}>"$lock_file"; flock "$lock_fd"; }
+unlock() { exec {lock_fd}>&-; }
+
+has_pids() { [[ -n $(ip netns pids "$1" 2>/dev/null) ]]; }
+
+# Does a command run (or start) in the tunnel through the helper? Markers of ended processes are removed.
+has_runs() {
+    local m found=1
+    for m in "$runs_dir/$1".*; do
+        [[ -e $m ]] || continue
+        if kill -0 "${m##*.}" 2>/dev/null; then
+            found=0
+        else
+            rm -f "$m"
+        fi
+    done
+    return "$found"
+}
+
+in_use() { has_pids "$1" || has_runs "$1"; }
+
+# Watcher: takes an on-demand tunnel down once nothing runs in it. When another command starts in the tunnel
+# meanwhile, it ends: that command starts its own watcher afterwards.
+reap() {
+    local unit=nslanes@$1.service
+    while systemctl -q is-active "$unit" && ! systemctl -q is-enabled "$unit" 2>/dev/null; do
+        lock
+        has_runs "$1" && return 0
+        if ! has_pids "$1"; then
+            systemctl stop "$unit"
+            return 0
+        fi
+        unlock
+        sleep 3
+    done
+}
+
+# The watcher as a unit of its own, so that the caller does not wait for it; when one already runs for the
+# tunnel, systemd-run fails and the existing one is enough.
+start_reaper() {
+    systemctl -q is-enabled "nslanes@$1.service" 2>/dev/null && return 0
+    systemctl -q is-active "nslanes@$1.service" || return 0
+    systemd-run --quiet --collect --unit="nslanes-reap-$1" "$HELPER" reap "$1" 2>/dev/null || true
+}
+
+# bring_up TUNNEL [permanent] – with the lock held; on failure the reason is in $err and the status is 1.
+# A running tunnel of the same exclusive group goes down first unless something runs in it; with "permanent"
+# the others of the group also stop being permanent (they would all start at boot).
+bring_up() {
+    local name=$1 permanent=${2:-} group other
+    err=
+    group=$(group_of "$name")
+    if [[ -n $group ]]; then
+        for other in $(tunnels); do
+            [[ $other != "$name" && $other == "$group"-* ]] || continue
+            [[ -z $permanent ]] || systemctl disable -q "nslanes@$other.service" 2>/dev/null || true
+            systemctl -q is-active "nslanes@$other.service" || continue
+            if in_use "$other"; then
+                err="tunnel $other is running with programs in it – end them first (EXCLUSIVE=\"$group\")"
+                return 1
+            fi
+            systemctl stop "nslanes@$other.service"
+        done
+    fi
+    if ! systemctl -q is-active "nslanes@$name.service"; then
+        if ! systemctl start "nslanes@$name.service"; then
+            err="tunnel $name failed to come up (journalctl -u nslanes@$name)"
+            return 1
+        fi
+    fi
+}
+
+# --- the tunnel itself (nslanes@TUNNEL.service) --------------------------------------------------------------
+# Values of a key from the [Interface] section, separated by spaces (key in lowercase)
+interface_values() {
+    awk -v key="$1" '
+        /^[[:space:]]*\[/ { in_if = (tolower($0) ~ /^[[:space:]]*\[interface\]/); next }
+        in_if {
+            line = $0
+            sub(/#.*/, "", line)
+            eq = index(line, "=")
+            if (!eq) next
+            k = tolower(substr(line, 1, eq - 1))
+            gsub(/[[:space:]]/, "", k)
+            if (k != key) next
+            v = substr(line, eq + 1)
+            gsub(/[,[:space:]]+/, " ", v)
+            printf "%s ", v
+        }' "$2"
+}
+
+# nftables in the tunnel's namespace: the proxy (microsocks, uid 65534) must not reach the namespace's own
+# addresses (services that programs in the tunnel bind to localhost or to all addresses) – only 127.0.0.1:1080,
+# where systemd-socket-proxyd hands it the connections. Everything to a local address leaves through lo.
+nft_rules() {
+    cat <<EOF
+table inet nslanes {
+    chain output {
+        type filter hook output priority filter; policy accept;
+        meta skuid $nobody ip daddr 127.0.0.1 tcp dport 1080 accept
+        meta skuid $nobody ip saddr 127.0.0.1 tcp sport 1080 accept
+        meta skuid $nobody oifname "lo" drop
+    }
+}
+EOF
+}
+nft_ensure() {
+    command -v nft >/dev/null || return 1
+    ip netns exec "$1" nft list table inet nslanes >/dev/null 2>&1 && return 0
+    nft_rules | ip netns exec "$1" nft -f -
+}
+
+tunnel_up() {
+    local name=$1 conf=$conf_dir/$1.conf iface=wg-$1 addrs dns mtu routes a cidr d lo hi search=()
+    [[ -r $conf ]] || die "$conf is missing"
+    if grep -qiE '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown|Table|SaveConfig)[[:space:]]*=' "$conf"; then
+        warn "$conf: PreUp/PostUp/PreDown/PostDown/Table/SaveConfig are ignored"
+    fi
+    read -ra addrs <<<"$(interface_values address "$conf")"
+    read -ra dns <<<"$(interface_values dns "$conf")"
+    read -ra mtu <<<"$(interface_values mtu "$conf")"
+    (( ${#addrs[@]} )) || die "$conf: Address is missing"
+
+    tunnel_down "$name" 2>/dev/null    # leftovers of an unfinished run
+    ip netns add "$name"
+    ip -n "$name" link set lo up
+    # ping without root: a new namespace allows unprivileged ICMP sockets to nobody – copy the main network's
+    read -r lo hi </proc/sys/net/ipv4/ping_group_range
+    ip netns exec "$name" sysctl -qw "net.ipv4.ping_group_range=$lo $hi"
+    ip link add "$iface" type wireguard
+    wg setconf "$iface" <(wg-quick strip "$conf")
+    routes=$(wg show "$iface" allowed-ips | cut -f2- | tr -s ' \t' '\n\n')
+    ip link set "$iface" netns "$name"
+    for a in "${addrs[@]}"; do
+        ip -n "$name" address add "$a" dev "$iface"
+    done
+    if (( ${#mtu[@]} )); then
+        ip -n "$name" link set "$iface" mtu "${mtu[0]}"
+    fi
+    ip -n "$name" link set "$iface" up
+    # Routes from AllowedIPs (0.0.0.0/0 and ::/0 = default route), as wg-quick does
+    for cidr in $routes; do
+        [[ $cidr == */* ]] || continue    # a peer without AllowedIPs: "(none)"
+        if [[ $cidr == *:* ]]; then
+            ip -n "$name" -6 route add "$cidr" dev "$iface"
+        else
+            ip -n "$name" -4 route add "$cidr" dev "$iface"
+        fi
+    done
+
+    mkdir -p "/etc/netns/$name"
+    {
+        echo "# nslanes: DNS from $conf"
+        for d in "${dns[@]}"; do
+            if [[ $d =~ ^[0-9.]+$ || $d == *:* ]]; then
+                echo "nameserver $d"
+            else
+                search+=("$d")
+            fi
+        done
+        if (( ${#search[@]} )); then
+            echo "search ${search[*]}"
+        fi
+    } >"/etc/netns/$name/resolv.conf"
+    # without resolve and mdns, which would ask outside the tunnel
+    sed -E 's/^hosts:.*/hosts: files myhostname dns/' /etc/nsswitch.conf >"/etc/netns/$name/nsswitch.conf"
+    if (( ! ${#dns[@]} )); then
+        warn "$conf has no DNS – names will not resolve in the tunnel"
+    fi
+    if command -v nft >/dev/null; then
+        nft_ensure "$name" || warn "nftables rules for the proxy could not be loaded in $name – its proxy stays closed"
+    fi
+}
+
+tunnel_down() {
+    local name=$1 iface=wg-$1
+    ip -n "$name" link delete "$iface" 2>/dev/null || true    # programs inside lose the network at once
+    ip link delete "$iface" 2>/dev/null || true               # leftover of an unfinished start
+    ip netns delete "$name" 2>/dev/null || true
+    rm -rf "/etc/netns/$name"
+}
+
+# --- -4 / -6 -------------------------------------------------------------------------------------------------
+# seccomp_filter 4|6 – classic BPF for setpriv --seccomp-filter: socket() of the other family fails with
+# EAFNOSUPPORT, everything else is allowed. Little-endian struct sock_filter {u16 code; u8 jt, jf; u32 k}.
+seccomp_filter() {
+    local block arch nr
+    if [[ $1 == 4 ]]; then block=10; else block=2; fi    # AF_INET6 / AF_INET
+    case $(uname -m) in
+        x86_64)  arch=0xC000003E nr=41 ;;                  # AUDIT_ARCH_X86_64, __NR_socket
+        aarch64) arch=0xC00000B7 nr=198 ;;
+        *)       return 1 ;;
+    esac
+    bpf 0x20 0 0 4                       # 0  load arch
+    bpf 0x15 0 6 "$arch"                 # 1  another ABI → allow
+    bpf 0x20 0 0 0                       # 2  load the syscall number
+    bpf 0x15 1 0 "$nr"                   # 3  socket → 5
+    bpf 0x15 0 3 $(( nr | 0x40000000 ))  # 4  socket of x32 → 5, anything else → allow
+    bpf 0x20 0 0 16                      # 5  load the first argument (domain)
+    bpf 0x15 0 1 "$block"                # 6  the other family → 7, else → allow
+    bpf 0x06 0 0 $(( 0x50000 | 97 ))     # 7  SECCOMP_RET_ERRNO | EAFNOSUPPORT
+    bpf 0x06 0 0 0x7FFF0000              # 8  SECCOMP_RET_ALLOW
+}
+bpf() {
+    # shellcheck disable=SC2059    # the format is built here on purpose: the bytes as \xNN escapes
+    printf "$(printf '\\x%02x' $(( $1 & 255 )) $(( $1 >> 8 & 255 )) "$2" "$3" \
+        $(( $4 & 255 )) $(( $4 >> 8 & 255 )) $(( $4 >> 16 & 255 )) $(( $4 >> 24 & 255 )))"
+}
+
+# The self-test of -4/-6 in a throwaway namespace (nothing listens there), as nobody: the blocked family must
+# fail with "Address family not supported", the allowed one get "Connection refused" (the filter loaded and
+# does not block everything); and a file can be bind-mounted over /etc/resolv.conf, as run does.
+# shellcheck disable=SC2016    # the inner script is expanded by the inner bash
+selftest_inner='
+    set -u
+    f=$1 dir=$2
+    ip link set lo up 2>/dev/null || { echo "cannot bring lo up in a test namespace"; exit 0; }
+    mount --bind "$dir/resolv" /etc/resolv.conf 2>/dev/null ||
+        { echo "cannot bind-mount a file over /etc/resolv.conf"; exit 0; }
+    if [[ $f == 4 ]]; then blocked=::1 allowed=127.0.0.1 other=6; else blocked=127.0.0.1 allowed=::1 other=4; fi
+    try() {
+        setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs --seccomp-filter "$dir/$f.bpf" \
+            -- env -i LC_ALL=C PATH=/usr/bin:/bin bash -c "exec 3<>/dev/tcp/$1/1" 2>&1
+    }
+    out=$(try "$blocked")
+    [[ $out == *"Address family not supported"* ]] ||
+        { echo "the seccomp filter did not block IPv$other (${out:-connected})"; exit 0; }
+    out=$(try "$allowed")
+    [[ $out == *"Connection refused"* ]] ||
+        { echo "IPv$f does not work under the seccomp filter (${out:-connected})"; exit 0; }
+    echo ok
+'
+family_selftest() {
+    local f=$1 dir out
+    case $(uname -m) in
+        x86_64|aarch64) ;;
+        *) echo "the architecture $(uname -m) is not supported"; return 0 ;;
+    esac
+    setpriv --help 2>&1 | grep -q -- --seccomp-filter || { echo "setpriv has no --seccomp-filter (util-linux too old)"; return 0; }
+    if [[ $f == 6 && ! -e /proc/net/if_inet6 ]]; then
+        echo "the kernel has no IPv6"
+        return 0
+    fi
+    dir=$(mktemp -d "$tmp_dir/selftest.XXXXXX")
+    seccomp_filter "$f" >"$dir/$f.bpf"
+    echo 'nameserver 127.0.0.1' >"$dir/resolv"
+    chmod 755 "$dir"
+    chmod 644 "$dir/$f.bpf" "$dir/resolv"
+    out=$(unshare --net --mount --propagation private -- bash -c "$selftest_inner" selftest "$f" "$dir" 2>&1) ||
+        out="cannot create a test namespace (${out:-unshare failed})"
+    rm -rf "$dir"
+    echo "${out:-no result}"
+}
+
+# family_status 4|6 – "ok" or the reason; cached for the boot, recomputed when the helper, the kernel or
+# util-linux change
+family_status() {
+    local cache=$run_dir/family-selftest key line
+    key="$VERSION $(uname -r) $(setpriv --version 2>/dev/null | awk '{print $NF}')"
+    if [[ -f $cache ]] && read -r line <"$cache" && [[ $line == "$key" ]]; then
+        sed -n "s/^$1 //p" "$cache"
+        return 0
+    fi
+    prepare_run_dir
+    { echo "$key"; echo "4 $(family_selftest 4)"; echo "6 $(family_selftest 6)"; } >"$cache.tmp"
+    mv -f "$cache.tmp" "$cache"
+    sed -n "s/^$1 //p" "$cache"
+}
+
+# --- SOCKS5 proxy --------------------------------------------------------------------------------------------
+proxy_dropin() { echo "$dropin_dir/nslanes-proxy@$1.socket.d/port.conf"; }
+proxy_port() {
+    local f
+    f=$(proxy_dropin "$1")
+    [[ -r $f ]] || return 0    # no port yet
+    sed -n 's/^ListenStream=127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$f" | head -n 1
+}
+proxy_enabled() { systemctl -q is-enabled "nslanes-proxy@$1.socket" 2>/dev/null; }
+
+# The first port from PROXY_PORT_BASE that no other tunnel has and nothing listens on
+proxy_free_port() {
+    local f p taken=" "
+    for f in "$dropin_dir"/nslanes-proxy@*.socket.d/port.conf; do
+        [[ -e $f ]] || continue
+        taken+="$(sed -n 's/^ListenStream=.*:\([0-9][0-9]*\)$/\1/p' "$f" | xargs) "
+    done
+    for (( p = port_base; p < port_base + 119; p++ )); do
+        [[ $taken == *" $p "* ]] && continue
+        ss -Hltn "sport = :$p" | grep -q . && continue
+        echo "$p"
+        return 0
+    done
+    die "no free port for the proxy between $port_base and $(( port_base + 118 ))"
+}
+
+proxyd() {
+    local p
+    for p in /usr/lib/systemd/systemd-socket-proxyd /lib/systemd/systemd-socket-proxyd; do
+        [[ -x $p ]] && { echo "$p"; return 0; }
+    done
+    return 1
+}
+
+proxy_on() {
+    local name=$1 port dropin
+    command -v microsocks >/dev/null || die "microsocks is not installed (the proxy needs it)"
+    command -v nft >/dev/null || die "nftables (nft) is not installed (the proxy needs it)"
+    proxyd >/dev/null || die "systemd-socket-proxyd is not installed (the proxy needs it)"
+    systemctl cat nslanes-proxy@.socket >/dev/null 2>&1 || die "the unit nslanes-proxy@.socket is not installed"
+    dropin=$(proxy_dropin "$name")
+    port=$(proxy_port "$name")
+    if [[ -z $port ]]; then
+        port=$(proxy_free_port)
+        mkdir -p "${dropin%/*}"
+        printf '# nslanes: port of the SOCKS5 proxy into the tunnel %s (kept by nslanes --proxy)\n[Socket]\nListenStream=127.0.0.1:%s\n' \
+            "$name" "$port" >"$dropin.tmp"
+        mv -f "$dropin.tmp" "$dropin"
+        systemctl daemon-reload
+    fi
+    systemctl reset-failed "nslanes-proxy@$name.socket" 2>/dev/null || true
+    systemctl enable -q --now "nslanes-proxy@$name.socket" ||
+        die "the proxy for $name did not start, is port $port taken? (journalctl -u nslanes-proxy@$name.socket)"
+}
+
+proxy_off() {
+    systemctl disable -q --now "nslanes-proxy@$1.socket" 2>/dev/null || true
+    systemctl stop "nslanes-proxy@$1.service" 2>/dev/null || true
+}
+
+# nslanes-proxy@TUNNEL.service, with the listening socket from systemd as fd 3 (LISTEN_PID = this PID, so the
+# final step is exec, never a fork): bring the tunnel up, start microsocks in it as nobody on 127.0.0.1:1080 and
+# replace itself with systemd-socket-proxyd inside the namespace, which passes the connections to microsocks and
+# ends after 5 minutes without one. When that is not possible (the tunnel cannot come up), systemd-socket-proxyd
+# stays in the main network and closes connections (its target does not exist) until 10 s pass without one.
+proxy_serve() {
+    local name=$1 proxyd_bin i pid marker
+    local drop=(setpriv --reuid=$nobody --regid=$nobody --clear-groups --no-new-privs --)
+    proxyd_bin=$(proxyd) || die "systemd-socket-proxyd is not installed"
+    if ! command -v microsocks >/dev/null; then
+        warn "microsocks is not installed – closing connections"
+    else
+        lock
+        if bring_up "$name"; then
+            marker=$runs_dir/$name.$$
+            : >"$marker"
+            unlock
+            if ! nft_ensure "$name"; then
+                warn "nftables rules could not be loaded in $name – closing connections"
+            else
+                # fd 3 (the listening socket) must not stay open in microsocks
+                ip netns exec "$name" "${drop[@]}" microsocks -q -i 127.0.0.1 -p 1080 3>&- </dev/null &
+                pid=$!
+                for (( i = 0; i < 100; i++ )); do
+                    if ss -N "$name" -Hltn 'sport = :1080' 2>/dev/null | grep -q .; then
+                        exec nsenter --net="/run/netns/$name" -- "${drop[@]}" "$proxyd_bin" --exit-idle-time=5min 127.0.0.1:1080
+                    fi
+                    kill -0 "$pid" 2>/dev/null || break
+                    sleep 0.1
+                done
+                kill -TERM "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+                warn "microsocks did not start listening in $name – closing connections"
+            fi
+            rm -f "$marker"
+            start_reaper "$name"
+        else
+            unlock
+            warn "$err – closing connections"
+        fi
+    fi
+    exec "${drop[@]}" "$proxyd_bin" --exit-idle-time=10s "$run_dir/no-tunnel.sock"
+}
+
+# --- run -----------------------------------------------------------------------------------------------------
+marker= files=()
+run_cleanup() {
+    [[ -z $marker ]] || rm -f "$marker"
+    (( ${#files[@]} == 0 )) || rm -f "${files[@]}"
+    [[ -z ${run_name:-} ]] || start_reaper "$run_name"
+}
+
+run_cmd() {
+    local family= uid=${SUDO_UID:-} gid=${SUDO_GID:-} status wrap=() limit=() rc=0
+    case ${1:-} in
+        -4|-6) family=${1#-}; shift ;;
+    esac
+    (( $# >= 2 )) || die "usage: nslanes-helper run [-4|-6] TUNNEL COMMAND [ARGS...]"
+    local name=$1
+    shift
+    check_name "$name"
+    # never run anything as root
+    [[ $uid =~ ^[1-9][0-9]*$ && $gid =~ ^[0-9]+$ ]] || die "run it through sudo as a normal user (the nslanes command)"
+    if [[ -n $family ]]; then
+        status=$(family_status "$family")
+        [[ $status == ok ]] || die "-4/-6 are not available on this system: $status"
+    fi
+
+    lock
+    bring_up "$name" || die "$err"
+    # The marker keeps the tunnel up even while the program is not in the namespace yet
+    marker=$runs_dir/$name.$$
+    : >"$marker"
+    run_name=$name
+    trap run_cleanup EXIT
+    unlock
+
+    if [[ -n $family ]]; then
+        ip -n "$name" -"$family" address show scope global | grep -q . || die "tunnel $name has no IPv$family address"
+        files=("$tmp_dir/$name.$$.bpf")
+        seccomp_filter "$family" >"${files[0]}"
+        chmod 644 "${files[0]}"
+        limit=(--no-new-privs --seccomp-filter "${files[0]}")
+        # ip netns exec gives every run its own mount namespace with /etc/netns/TUNNEL/resolv.conf as
+        # /etc/resolv.conf; this run gets a copy with only the servers of the family bound over it (glibc gives
+        # up the whole lookup when it cannot open a socket to a server)
+        if [[ -f /etc/netns/$name/resolv.conf ]]; then
+            files+=("$tmp_dir/$name.$$.resolv")
+            awk -v six=$(( family == 6 )) '
+                $1 == "nameserver" { if (($2 ~ /:/) != six) next; n++ }
+                { print }
+                END { exit !n }' "/etc/netns/$name/resolv.conf" >"${files[1]}" ||
+                die "tunnel $name has no IPv$family DNS server"
+            chmod 644 "${files[1]}"
+            # shellcheck disable=SC2016    # expanded by sh
+            wrap=(sh -c 'mount --bind "$0" /etc/resolv.conf && exec "$@"' "${files[1]}")
+        fi
+    fi
+
+    # Ctrl+C and friends belong to the program; the helper only waits for it to end and cleans up
+    trap ':' INT TERM HUP
+    ip netns exec "$name" "${wrap[@]}" setpriv --reuid="$uid" --regid="$gid" --init-groups --reset-env "${limit[@]}" \
+        -- "$@" || rc=$?
+    exit "$rc"
+}
+
+# --- main ----------------------------------------------------------------------------------------------------
+read_settings
+cmd=${1:-}
+(( $# )) && shift
+case $cmd in
+    --version)
+        echo "nslanes $VERSION api $API"
+        ;;
+    list)
+        tunnels
+        ;;
+    selftest)
+        echo "-4: $(family_status 4)"
+        echo "-6: $(family_status 6)"
+        ;;
+    run)
+        run_cmd "$@"
+        ;;
+    start|stop|enable|disable|proxy-on|proxy-off)
+        (( $# == 1 )) || die "usage: nslanes-helper $cmd TUNNEL"
+        check_name "$1"
+        unit=nslanes@$1.service
+        socket=nslanes-proxy@$1.socket
+        lock
+        case $cmd in
+            start)
+                bring_up "$1" || die "$err"
+                ! proxy_enabled "$1" || systemctl start "$socket"
+                unlock
+                start_reaper "$1"
+                ;;
+            # the proxy pauses too, otherwise its next connection would bring the tunnel straight back up
+            stop)
+                systemctl stop "$socket" 2>/dev/null || true
+                systemctl stop "$unit"
+                ;;
+            enable)
+                bring_up "$1" permanent || die "$err"
+                systemctl enable -q "$unit"
+                ! proxy_enabled "$1" || systemctl start "$socket"
+                ;;
+            disable)
+                systemctl disable -q "$unit"
+                unlock
+                start_reaper "$1"
+                ;;
+            proxy-on)  proxy_on "$1" ;;
+            proxy-off) unlock; proxy_off "$1" ;;
+        esac
+        ;;
+    up|down)
+        (( $# == 1 )) || die "usage: nslanes-helper $cmd TUNNEL"
+        check_name "$1"
+        require_unit "$(tunnel_cgroup "$1")"
+        if [[ $cmd == up ]]; then
+            trap 'tunnel_down "$1"' EXIT    # a failed start leaves nothing behind
+            tunnel_up "$1"
+            trap - EXIT
+            # the main process itself reports ready (NotifyAccess=main), then the unit stays active (exited)
+            exec systemd-notify --ready
+        fi
+        tunnel_down "$1"
+        ;;
+    proxy)
+        (( $# == 1 )) || die "usage: nslanes-helper proxy TUNNEL"
+        check_name "$1"
+        require_unit "$(proxy_cgroup "$1")"
+        proxy_serve "$1"
+        ;;
+    reap-start)
+        (( $# == 1 )) || die "usage: nslanes-helper reap-start TUNNEL"
+        check_name "$1"
+        require_unit "$(proxy_cgroup "$1")"
+        prepare_run_dir
+        has_runs "$1" || true    # removes the marker of the ended proxy
+        start_reaper "$1"
+        ;;
+    reap)
+        (( $# == 1 )) || die "usage: nslanes-helper reap TUNNEL"
+        check_name "$1"
+        require_unit "$(reap_cgroup "$1")"
+        reap "$1"
+        ;;
+    *)
+        die "usage: nslanes-helper run|start|stop|enable|disable|proxy-on|proxy-off|list|selftest|--version …"
+        ;;
+esac

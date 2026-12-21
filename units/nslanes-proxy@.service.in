@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=nslanes SOCKS5 proxy into the tunnel %i
+Documentation=https://github.com/zadrakar/nslanes
+# Started by nslanes-proxy@%i.socket at the first connection. The helper brings the tunnel up, starts microsocks
+# in it and becomes systemd-socket-proxyd inside the tunnel; when the tunnel cannot come up, it closes
+# connections instead and ends after 10 s without one, so the next connection tries again.
+PartOf=nslanes@%i.service
+After=nslanes@%i.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=@LIBEXECDIR@/nslanes-helper proxy %i
+# when the proxy ends, an on-demand tunnel goes down once nothing else runs in it
+ExecStopPost=@LIBEXECDIR@/nslanes-helper reap-start %i

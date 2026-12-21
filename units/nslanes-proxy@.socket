@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=nslanes SOCKS5 proxy into the tunnel %i: listens on 127.0.0.1 in the main network
+Documentation=https://github.com/zadrakar/nslanes
+
+[Socket]
+# ListenStream=127.0.0.1:PORT is in nslanes-proxy@TUNNEL.socket.d/port.conf, written by
+# "nslanes --proxy TUNNEL on"; the port stays the same when the proxy is switched off and on again.
+
+[Install]
+WantedBy=sockets.target

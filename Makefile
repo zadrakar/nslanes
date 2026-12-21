@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: MIT
+#
+#   make check                      shellcheck, syntax checks, systemd-analyze verify
+#   sudo make install               install to /usr/local, create the group nslanes, reload systemd
+#   sudo make uninstall             remove the installed files (keeps /etc/nslanes, proxy ports, enablement)
+#   make check-installed            exit 1 when an installed file differs from this tree
+#   make DESTDIR=… install-files    copy only (packaging)
+
+PREFIX     ?= /usr/local
+BINDIR     ?= $(PREFIX)/bin
+LIBEXECDIR ?= $(PREFIX)/libexec
+DATADIR    ?= $(PREFIX)/share
+ifeq ($(PREFIX),/usr)
+SYSTEMDUNITDIR ?= /usr/lib/systemd/system
+SYSUSERSDIR    ?= /usr/lib/sysusers.d
+TMPFILESDIR    ?= /usr/lib/tmpfiles.d
+else
+SYSTEMDUNITDIR ?= /etc/systemd/system
+SYSUSERSDIR    ?= /etc/sysusers.d
+TMPFILESDIR    ?= /etc/tmpfiles.d
+endif
+SUDOERSDIR := /etc/sudoers.d
+ZSHCOMPDIR  := $(DATADIR)/zsh/site-functions
+BASHCOMPDIR := $(DATADIR)/bash-completion/completions
+
+VERSION ?= $(shell git describe --tags --dirty 2>/dev/null | sed 's/^v//' || true)
+ifeq ($(strip $(VERSION)),)
+VERSION := $(shell h=$$(git rev-parse --short HEAD 2>/dev/null) && echo 0.0.0-g$$h)
+endif
+
+HELPER := $(LIBEXECDIR)/nslanes-helper
+SHELLCHECK ?= shellcheck
+SUBST   = sed -e 's|@VERSION@|$(VERSION)|g' -e 's|@LIBEXECDIR@|$(LIBEXECDIR)|g' -e 's|@HELPER@|$(HELPER)|g'
+
+# Installed files (without DESTDIR), for uninstall and check-installed
+FILES = $(BINDIR)/nslanes $(HELPER) \
+	$(SYSTEMDUNITDIR)/nslanes@.service $(SYSTEMDUNITDIR)/nslanes-proxy@.socket \
+	$(SYSTEMDUNITDIR)/nslanes-proxy@.service $(SUDOERSDIR)/50-nslanes \
+	$(SYSUSERSDIR)/nslanes.conf $(TMPFILESDIR)/nslanes.conf \
+	$(ZSHCOMPDIR)/_nslanes $(BASHCOMPDIR)/nslanes
+
+SCRIPTS = nslanes nslanes-helper completions/nslanes.bash
+
+.PHONY: all version install-files install uninstall check-installed check
+
+all:
+	@echo "nothing to build: make check, sudo make install, sudo make uninstall, make check-installed"
+
+version:
+	@[ -n "$(VERSION)" ] || { echo "no version: run in a git clone or give VERSION=…" >&2; exit 1; }
+	@echo "$(VERSION)"
+
+install-files: version
+	install -d -m 0755 $(DESTDIR)$(BINDIR) $(DESTDIR)$(LIBEXECDIR) $(DESTDIR)$(SYSTEMDUNITDIR) \
+		$(DESTDIR)$(SYSUSERSDIR) $(DESTDIR)$(TMPFILESDIR) $(DESTDIR)$(ZSHCOMPDIR) $(DESTDIR)$(BASHCOMPDIR)
+	install -d -m 0750 $(DESTDIR)$(SUDOERSDIR)
+	install -d -m 0755 $(DESTDIR)/etc/nslanes
+	install -d -m 0700 $(DESTDIR)/etc/nslanes/tunnels
+	$(SUBST) nslanes >$(DESTDIR)$(BINDIR)/nslanes && chmod 0755 $(DESTDIR)$(BINDIR)/nslanes
+	$(SUBST) nslanes-helper >$(DESTDIR)$(HELPER) && chmod 0755 $(DESTDIR)$(HELPER)
+	$(SUBST) units/nslanes@.service.in >$(DESTDIR)$(SYSTEMDUNITDIR)/nslanes@.service
+	$(SUBST) units/nslanes-proxy@.service.in >$(DESTDIR)$(SYSTEMDUNITDIR)/nslanes-proxy@.service
+	install -m 0644 units/nslanes-proxy@.socket $(DESTDIR)$(SYSTEMDUNITDIR)/
+	chmod 0644 $(DESTDIR)$(SYSTEMDUNITDIR)/nslanes@.service $(DESTDIR)$(SYSTEMDUNITDIR)/nslanes-proxy@.service
+	install -m 0644 nslanes.sysusers $(DESTDIR)$(SYSUSERSDIR)/nslanes.conf
+	install -m 0644 nslanes.tmpfiles $(DESTDIR)$(TMPFILESDIR)/nslanes.conf
+	install -m 0644 completions/_nslanes $(DESTDIR)$(ZSHCOMPDIR)/_nslanes
+	install -m 0644 completions/nslanes.bash $(DESTDIR)$(BASHCOMPDIR)/nslanes
+	@# the sudoers file is checked before it takes effect: a broken one would lock sudo
+	$(SUBST) nslanes.sudoers.in >$(DESTDIR)$(SUDOERSDIR)/.50-nslanes.tmp
+	chmod 0440 $(DESTDIR)$(SUDOERSDIR)/.50-nslanes.tmp
+	if command -v visudo >/dev/null; then visudo -cqf $(DESTDIR)$(SUDOERSDIR)/.50-nslanes.tmp \
+		|| { rm -f $(DESTDIR)$(SUDOERSDIR)/.50-nslanes.tmp; exit 1; }; fi
+	mv -f $(DESTDIR)$(SUDOERSDIR)/.50-nslanes.tmp $(DESTDIR)$(SUDOERSDIR)/50-nslanes
+	@# settings: an example the first time, never overwritten
+	[ -e $(DESTDIR)/etc/nslanes/nslanes.conf ] || install -m 0644 nslanes.conf.example $(DESTDIR)/etc/nslanes/nslanes.conf
+
+install:
+	@if command -v pacman >/dev/null && pacman -Qq nslanes >/dev/null 2>&1; then \
+		echo "the package nslanes is installed – remove it first (never both on one machine)" >&2; exit 1; fi
+	@[ "$$(id -u)" = 0 ] || { echo "run it as root: sudo make install" >&2; exit 1; }
+	$(MAKE) --no-print-directory install-files
+	systemd-sysusers $(SYSUSERSDIR)/nslanes.conf
+	systemd-tmpfiles --create $(TMPFILESDIR)/nslanes.conf
+	systemctl daemon-reload
+	@echo "installed nslanes $(VERSION); users need the group nslanes: usermod -aG nslanes USER, then log in again"
+
+uninstall:
+	@[ "$$(id -u)" = 0 ] || { echo "run it as root: sudo make uninstall" >&2; exit 1; }
+	rm -f $(FILES)
+	systemctl daemon-reload
+	@echo "kept: /etc/nslanes (tunnels, settings), proxy ports in /etc/systemd/system/nslanes-proxy@*.socket.d, the group nslanes"
+
+check-installed:
+	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
+	$(MAKE) --no-print-directory -s DESTDIR=$$tmp install-files >/dev/null && rc=0 && \
+	for f in $(FILES); do \
+		if [ ! -e "$$f" ] && [ -r "$$(dirname "$$f")" ]; then echo "missing: $$f"; rc=1; \
+		elif [ ! -r "$$f" ]; then echo "not readable, not checked: $$f" >&2; \
+		elif ! cmp -s "$$tmp$$f" "$$f"; then echo "differs: $$f"; rc=1; fi; \
+	done; exit $$rc
+
+check:
+	$(SHELLCHECK) -x $(SCRIPTS)
+	for f in $(SCRIPTS); do bash -n $$f || exit 1; done
+	zsh -n completions/_nslanes
+	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
+	$(MAKE) --no-print-directory -s DESTDIR=$$tmp PREFIX=/usr LIBEXECDIR=/usr/lib/nslanes install-files >/dev/null && \
+	mkdir $$tmp/units && cd $$tmp/units && \
+	for u in nslanes@ nslanes-proxy@; do \
+		sed "s|/usr/lib/nslanes/|$$tmp/usr/lib/nslanes/|" $$tmp/usr/lib/systemd/system/$$u.service >$$u.service; done && \
+	cp $$tmp/usr/lib/systemd/system/nslanes-proxy@.socket . && \
+	printf '[Socket]\nListenStream=127.0.0.1:1\n' >>nslanes-proxy@.socket && \
+	SYSTEMD_LOG_LEVEL=warning systemd-analyze verify --man=no \
+		nslanes@test.service nslanes-proxy@test.service nslanes-proxy@test.socket && echo "units ok"
