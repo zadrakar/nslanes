@@ -7,7 +7,9 @@
 #   nslanes                     in a terminal: the tunnels with their state, refreshed every 2 s; ↑↓ select a
 #                               tunnel, Enter or → offers what can be done with it: start or stop it, end the
 #                               programs in it, make it permanent or on demand, switch its proxy on or off, open
-#                               a shell or Firefox in it; ← or Esc goes back. Without a terminal: the overview only.
+#                               a shell or Firefox in it, share its network port or keep it (--port); ← or Esc
+#                               goes back. VPN tunnels first, then network ports, each in its own colour.
+#                               Without a terminal: the overview only.
 #   nslanes TUNNEL              a shell in the tunnel (whatever you start from it goes through the tunnel)
 #   nslanes TUNNEL COMMAND...   a command in the tunnel, arguments passed unchanged
 #   nslanes TUNNEL firefox ...  Firefox with its own profile "nslanes" (-P nslanes is added; another profile:
@@ -21,6 +23,11 @@
 #                               that must stay outside or use several tunnels at once. The port is chosen at the
 #                               first "on" and stays. The first connection brings the tunnel up; 5 minutes after
 #                               the last one an on-demand tunnel goes down. "on" lasts across reboots.
+#   nslanes --port              network ports (TUNNEL.link): only for nslanes, or shared with the main network
+#   nslanes --port TUNNEL keep|share
+#                               keep: the port is only for nslanes, NetworkManager leaves it alone; share: the
+#                               main network (NetworkManager) uses it while no tunnel has it, the tunnel takes
+#                               it when it starts. Asks for your sudo password: an administrator decides.
 #   nslanes --list              the names of the configured tunnels
 #   nslanes --version           versions and whether -4/-6 are available
 #
@@ -92,19 +99,23 @@ check_helper() {
 h() { check_helper; sudo -n "$helper" "$@"; }
 
 # --- state of the tunnels ------------------------------------------------------------------------------------
-# The helper lists "NAME TYPE" (wg, ovpn, link; conflict = several files, refused); an older one only the names
+# The helper lists "NAME TYPE" (wg, ovpn, link; conflict = several files, refused), "NAME link share" for a shared
+# network port; an older one only the names
 list_tunnels() { h list | cut -d' ' -f1; }
-# load_tunnels – tunnels=(NAME…), types[NAME]=TYPE, in the current shell
+# load_tunnels – tunnels=(NAME…), VPN tunnels first, then network ports; types[NAME]=TYPE, shared[NAME]=1 for a
+# shared port; in the current shell
 tunnels=()
-declare -A types=()
+declare -A types=() shared=()
 load_tunnels() {
-    local n t
+    local n t sh ports=()
     check_helper
-    tunnels=() types=()
-    while read -r n t; do
-        tunnels+=("$n")
+    tunnels=() types=() shared=()
+    while read -r n t sh; do
         types[$n]=${t:-wg}
+        [[ $sh != share ]] || shared[$n]=1
+        if [[ $t == link ]]; then ports+=("$n"); else tunnels+=("$n"); fi
     done < <(h list)
+    tunnels+=("${ports[@]}")
 }
 is_up() { systemctl -q is-active "nslanes@$1"; }
 # failed: the last start failed, or the tunnel ended on its own (OpenVPN exited); start tries again
@@ -181,12 +192,13 @@ overview() {
 
 # --- interactive menu ----------------------------------------------------------------------------------------
 G=10 Y=11 R=9 DIM=245 ACC=12          # 256-colour palette: green, yellow, red, grey, accent
+VPN=14 PORT=13                        # names and types: VPN tunnels cyan, network ports magenta
 paint() {                             # paint COLOUR [bold] TEXT
     local c=$1 b=
     if [[ $2 == bold ]]; then b='1;'; shift; fi
     printf '\e[%s38;5;%sm%s\e[0m' "$b" "$c" "$2"
 }
-pad() { printf '%-*s' "$2" "$1"; }
+pad() { printf '%s%*s' "$1" $(( $2 > ${#1} ? $2 - ${#1} : 0 )) ''; }    # by characters (printf counts bytes: —)
 ok() { msgs+=("$(paint $G "✔ $*")"); }
 fail() { msgs+=("$(paint $R "✖ $*")"); }
 
@@ -240,14 +252,16 @@ end_programs() {
 screen() { printf '\e[H%s\e[J' "$1"; }    # redraw without flicker: home, content (lines end with \e[K), clear rest
 
 draw_main() {
-    local i t s p m out title=' Tunnels ' bar
+    local i t s p m c out title=' Tunnels ' bar
     bar=$(printf '─%.0s' $(seq $(( ${#title} + 2 ))))
     out="$(paint $ACC "╭$bar╮")"$'\e[K\n'"$(paint $ACC bold "│ $title │")   $(paint $DIM 'refreshed every 2 s')"$'\e[K\n'
     out+="$(paint $ACC "╰$bar╯")"$'\e[K\n'
+    out+="$(paint $DIM "     $(pad TUNNEL 12) $(pad TYPE 4) $(pad STATE 6) $(pad MODE 11) $(pad PROXY 14) PROGRAMS")"$'\e[K\n'
     for i in "${!tunnels[@]}"; do
         t=${tunnels[i]}
         if (( i == sel )); then s="$(paint $ACC bold '❯')"; else s=' '; fi
-        s+=" $(( i + 1 ))  $(pad "$t" 12) $(paint $DIM "$(pad "${types[$t]}" 4)") "
+        if [[ ${types[$t]} == link ]]; then c=$PORT; else c=$VPN; fi
+        s+=" $(( i + 1 ))  $(paint $c "$(pad "$t" 12) $(pad "${types[$t]}" 4)") "
         case $(state_of "$t") in
             up)     s+="$(paint $G "$(pad up 6)")" ;;
             failed) s+="$(paint $R "$(pad failed 6)")" ;;
@@ -272,7 +286,7 @@ draw_main() {
 
 # tunnel_menu TUNNEL – the actions that make sense for it now; result in msgs
 tunnel_menu() {
-    local t=$1 sel=0 key up perm progs out i s items descs proxy port pst
+    local t=$1 sel=0 key up perm progs out i s items descs proxy port pst portinfo mode
     while :; do
         up='' perm='' items=() descs=()
         is_up "$t" && up=1
@@ -299,11 +313,19 @@ tunnel_menu() {
         else
             items+=(proxy-off);    descs+=("switch the proxy off – port $port stays reserved for the next time")
         fi
+        if [[ ${types[$t]} == link && -n ${shared[$t]:-} ]]; then
+            items+=('keep port');  descs+=("only for nslanes: NetworkManager leaves the port alone – your sudo password (nslanes --port $t keep)")
+        elif [[ ${types[$t]} == link ]]; then
+            items+=('share port'); descs+=("NetworkManager uses the port while no tunnel has it, $t takes it at start – your sudo password (nslanes --port $t share)")
+        fi
         items+=(shell firefox)
         descs+=("a shell in the tunnel – exit it to come back here" "Firefox with the profile $ff_profile, in the background")
         (( sel < ${#items[@]} )) || sel=$(( ${#items[@]} - 1 ))
 
-        out=" $(paint $ACC bold "$t")  $(paint $DIM "${types[$t]} · $(state_of "$t") · $([[ -n $perm ]] && echo permanent || echo 'on demand') · programs: ${progs:-none} · proxy: $proxy")"$'\e[K\n\e[K\n'
+        if [[ ${types[$t]} != link ]]; then portinfo=
+        elif [[ -n ${shared[$t]:-} ]]; then portinfo=' · port shared with the main network'
+        else portinfo=' · port only for nslanes'; fi
+        out=" $(paint $ACC bold "$t")  $(paint $DIM "${types[$t]} · $(state_of "$t") · $([[ -n $perm ]] && echo permanent || echo 'on demand') · programs: ${progs:-none} · proxy: $proxy$portinfo")"$'\e[K\n\e[K\n'
         for i in "${!items[@]}"; do
             if (( i == sel )); then s="$(paint $ACC bold '❯')"; else s=' '; fi
             out+="$s $(( i + 1 ))  $(pad "${items[i]}" 10) ${descs[i]}"$'\e[K\n'
@@ -339,6 +361,21 @@ tunnel_menu() {
                 ;;
             firefox)
                 setsid -f "$self" "$t" firefox </dev/null >/dev/null 2>&1 && ok "Firefox is starting in $t" || fail "Firefox did not start"
+                ;;
+            'share port'|'keep port')
+                # an administrator decides: sudo with a password (its prompt and complaints on the terminal)
+                mode=${items[sel]% port}
+                stty "$tty_saved"; printf '\e[H\e[2J\e[?25h'
+                echo "nslanes --port $t $mode – sudo may ask for your password."
+                if ! sudo -v; then
+                    fail "$t: sudo refused – an administrator decides who has the port (nslanes --port $t $mode)"
+                elif out=$(sudo -n "$helper" port "$t" "$mode" 2>&1); then
+                    while IFS= read -r i; do ok "$i"; done <<<"$out"
+                else
+                    fail "$t: $(sed -n '$s/^nslanes: //p' <<<"$out")"
+                fi
+                load_tunnels
+                stty -echo -icanon; printf '\e[?25l\e[H\e[2J'
                 ;;
         esac
         return 0
@@ -516,6 +553,29 @@ proxy_cmd() {
     fi
 }
 
+# nslanes --port [TUNNEL keep|share] – the network ports and who has them while their tunnel is down
+port_cmd() {
+    local t any=
+    load_tunnels
+    if (( $# == 0 )); then
+        for t in "${tunnels[@]}"; do
+            [[ ${types[$t]} == link ]] || continue
+            if [[ -n ${shared[$t]:-} ]]; then
+                printf '%-12s shared: the main network uses the port while no tunnel has it\n' "$t"
+            else
+                printf '%-12s only for nslanes\n' "$t"
+            fi
+            any=1
+        done
+        [[ -n $any ]] || echo "no network port tunnels (TUNNEL.link in /etc/nslanes/tunnels)" >&2
+        return 0
+    fi
+    (( $# == 2 )) && [[ $2 == @(keep|share) ]] || die "usage: nslanes --port [TUNNEL keep|share]"
+    [[ ${types[$1]:-} == link ]] || die "$1 is not a network port tunnel (nslanes --port lists them)"
+    # an administrator decides: sudo with a password, not the group's rule
+    sudo "$helper" port "$1" "$2"
+}
+
 version_cmd() {
     local out line
     echo "nslanes $VERSION"
@@ -539,6 +599,7 @@ version_cmd() {
 (( $# )) || { if [[ -t 0 && -t 1 ]]; then menu; else overview; fi; exit 0; }
 case $1 in
     --proxy)   shift; proxy_cmd "$@"; exit 0 ;;
+    --port)    shift; port_cmd "$@"; exit 0 ;;
     --list)    list_tunnels; exit 0 ;;
     --version) version_cmd; exit 0 ;;
 esac

@@ -52,6 +52,7 @@ cd /root || exit 1
 routes() { { ip route; ip -6 route; } | sed 's/ expires [0-9]*sec//'; }
 lib_before=$(ls -A /var/lib/dhcpcd 2>&1)
 md5_before=$(md5sum /etc/resolv.conf) route_before=$(routes) host_before=$(</proc/sys/kernel/hostname)
+cp /etc/resolv.conf /root/resolv.before
 
 echo '##### overview'
 T 'nslanes'
@@ -79,6 +80,9 @@ T 'time nslanes xy sh -c "ip -br addr; ip route; cat /etc/resolv.conf"'
 T 'nslanes xy curl -s -m 10 -o /dev/null -w "%{http_code}\n" https://deb.debian.org/'
 T 'nslanes xy curl -s -m 5 http://10.0.2.100/'
 T 'nslanes -4 xy curl -s -m 10 -o /dev/null -w "%{http_code}\n" https://deb.debian.org/'
+echo '##### on demand: down once nothing runs in it (its own dhcpcd does not count)'
+for (( i = 0; i < 20; i++ )); do systemctl -q is-active nslanes@xy || break; sleep 1; done
+r systemctl is-active nslanes@xy
 r journalctl -b --no-pager -o cat -u nslanes@xy
 r ls -A /run/dhcpcd
 echo '##### proxy'
@@ -139,6 +143,66 @@ if systemctl -q is-active NetworkManager; then      # a port NetworkManager mana
 fi
 T 'nslanes badkey true'
 r ip -br link
+
+echo '##### a port shared with the main network (SHARE=yes, nslanes-helper port share|keep)'
+printf 'DEVICE=%s\nADDRESS=10.0.2.49/24\n' "$p2" >$t/mark.link
+printf '# shared with the main network\nDEVICE=%s\nDHCP=yes\n' "$p2" >$t/shared.link
+chmod 600 $t/mark.link $t/shared.link
+# where dhcp-check.py stops reading: from here on the main network's own DHCP client uses the port too
+T 'nslanes mark curl -s -m 5 -o /dev/null -w "%{http_code}\n" http://10.0.2.100/'
+T "sudo -n $H port shared share"    # not in the group's rule: an administrator decides
+T 'nslanes --port shared share'     # sudo asks for a password, there is no terminal
+nm=
+if systemctl -q is-active NetworkManager; then
+    nm=1
+    # a list of the administrator's own: nslanes' list adds to it (+=)
+    printf '[keyfile]\nunmanaged-devices=interface-name:dummy7\n' >/etc/NetworkManager/conf.d/50-nslanes-test.conf
+    nmcli -w 10 connection add type ethernet ifname "$p2" con-name nslanes-shared >/dev/null
+else
+    printf '[Match]\nName=%s\n[Network]\nDHCP=yes\n' "$p2" >/etc/systemd/network/04-nslanes-shared.network
+fi
+r "$H" port shared share
+r cat $t/shared.link
+if [[ -n $nm ]]; then
+    r cat /etc/NetworkManager/conf.d/90-nslanes.conf
+    r sh -c 'NetworkManager --print-config | grep unmanaged-devices'
+else
+    networkctl reload
+fi
+waitaddr() { local i; for (( i = 0; i < 40; i++ )); do [[ -z $(ip -4 -o address show dev "$1" scope global 2>/dev/null) ]] || break; sleep 0.5; done; }
+waitaddr "$p2"
+r ip -br address show dev "$p2"
+T 'nslanes --port'
+T 'nslanes xy true'                 # not shared: refused while the main network has the port
+T 'nslanes shared sh -c "ip -br addr; ip route"'
+T 'nslanes shared curl -s -m 5 http://10.0.2.100/'
+T 'setsid nslanes shared sleep 20 >/dev/null 2>&1 </dev/null & sleep 8'
+r ip -br address show dev "$p2"
+r ip route show dev "$p2"
+T "sudo -n $H stop shared"
+waitaddr "$p2"
+r ip -br address show dev "$p2"    # the main network has it again
+[[ -z $nm ]] || r nmcli -t -f DEVICE,STATE,CONNECTION device
+r "$H" port shared keep
+r cat $t/shared.link
+if [[ -n $nm ]]; then
+    r cat /etc/NetworkManager/conf.d/90-nslanes.conf
+    r nmcli -t -f DEVICE,STATE device
+    r ip -br address show dev "$p2"
+    T 'nslanes xy true'             # only for nslanes again
+    sleep 3                         # until the watcher has taken xy down
+    echo '[main]' >>/etc/NetworkManager/conf.d/90-nslanes.conf
+    r "$H" port shared share        # more than nslanes' list in its file: refused, nothing changed
+    r cat $t/shared.link
+    nmcli connection delete nslanes-shared >/dev/null
+    rm /etc/NetworkManager/conf.d/50-nslanes-test.conf
+    nm_ports 52:54:00:12:34:57 52:54:00:12:34:58
+else
+    rm /etc/systemd/network/04-nslanes-shared.network
+    networkctl reload; sleep 2
+fi
+ip address flush dev "$p2"; ip link set "$p2" down
+T 'nslanes xy true'
 r env NSLANES_LINK=xy reason=BOUND "$H"
 echo 'touch /tmp/pwned-env' >/tmp/benv.sh
 r env 'BASH_FUNC_systemctl%%=() { touch /tmp/pwned-func; }' BASH_ENV=/tmp/benv.sh NSLANES_LINK=xy reason=BOUND "$H"
@@ -146,7 +210,8 @@ r ls /tmp/pwned-func /tmp/pwned-env
 T "NSLANES_LINK=xy reason=BOUND sudo -n $H"
 
 echo '##### the main network is untouched'
-[[ $(md5sum /etc/resolv.conf) == "$md5_before" ]] && echo "main resolv.conf unchanged" || echo "MAIN RESOLV.CONF CHANGED"
+[[ $(md5sum /etc/resolv.conf) == "$md5_before" ]] && echo "main resolv.conf unchanged" ||
+    { echo "MAIN RESOLV.CONF CHANGED"; diff /root/resolv.before /etc/resolv.conf; }
 [[ $(routes) == "$route_before" ]] && echo "main routes unchanged" || { echo "MAIN ROUTES CHANGED"; routes; }
 [[ $(ls -A /var/lib/dhcpcd 2>&1) == "$lib_before" ]] && echo "/var/lib/dhcpcd unchanged ($lib_before)" || echo "/var/lib/dhcpcd CHANGED: $(ls -A /var/lib/dhcpcd)"
 [[ $(</proc/sys/kernel/hostname) == "$host_before" ]] && echo "hostname unchanged" || echo "HOSTNAME CHANGED: $(</proc/sys/kernel/hostname)"

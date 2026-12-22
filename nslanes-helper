@@ -11,6 +11,8 @@
 #   start|stop|enable|disable TUNNEL       bring a tunnel up or down, make it permanent or on demand
 #   proxy-on|proxy-off TUNNEL              the SOCKS5 proxy of a tunnel on 127.0.0.1
 #   list                                   the configured tunnels
+# Called by an administrator (sudo with a password; not in the group's sudoers rule):
+#   port TUNNEL share|keep                 who has a network port while its tunnel is down (nslanes --port)
 #   selftest                               whether -4/-6 work on this system
 #   --version                              "nslanes VERSION api N"
 # Called only from its own systemd units (refused anywhere else):
@@ -120,9 +122,10 @@ tunnel_type() {
     esac
 }
 
-# "NAME TYPE" per configured tunnel, sorted
+# "NAME TYPE" per configured tunnel, sorted; "NAME link share" for a network port the main network uses while
+# the tunnel is down (SHARE=yes)
 tunnels() {
-    local f n
+    local f n t
     local -A seen=()
     for f in "$conf_dir"/*.conf "$conf_dir"/*.ovpn "$conf_dir"/*.link; do
         [[ -f $f ]] || continue
@@ -130,7 +133,9 @@ tunnels() {
         n=${n%.*}
         [[ $n =~ $name_re && -z ${seen[$n]:-} ]] || continue
         seen[$n]=1
-        echo "$n $(tunnel_type "$n")"
+        t=$(tunnel_type "$n")
+        [[ $t != link ]] || ! link_shared "$n" || t+=' share'
+        echo "$n $t"
     done | sort
 }
 tunnel_names() { tunnels | cut -d' ' -f1; }
@@ -204,7 +209,16 @@ prepare_run_dir() { install -d -m 0755 "$run_dir" "$paused_dir"; install -d -m 0
 lock()   { prepare_run_dir; exec {lock_fd}>"$lock_file"; flock "$lock_fd"; }
 unlock() { exec {lock_fd}>&-; }
 
-has_pids() { [[ -n $(ip netns pids "$1" 2>/dev/null) ]]; }
+# Processes in the tunnel – not the tunnel's own (dhcpcd of a network port runs in it for the tunnel's life and
+# would keep an on-demand tunnel up for ever)
+has_pids() {
+    local pid cg
+    for pid in $(ip netns pids "$1" 2>/dev/null); do
+        { cg=$(<"/proc/$pid/cgroup"); } 2>/dev/null || continue
+        [[ $cg == *"::$(tunnel_cgroup "$1")" ]] || return 0
+    done
+    return 1
+}
 
 # Does a command run (or start) in the tunnel through the helper? Markers of ended processes are removed.
 has_runs() {
@@ -676,11 +690,15 @@ ovpn_up() {
 #   ADDRESS=ADDR/PREFIX … [GATEWAY=ADDR …]    static addresses (IPv4/IPv6); a default route per family
 #   DHCP=yes                                 address, gateway and DNS from the network (dhcpcd)
 #   DNS=ADDR …                               DNS servers (instead of DHCP's)
+#   SHARE=yes                                the main network may use the port while the tunnel is down: the
+#                                            tunnel takes it from NetworkManager or systemd-networkd at start
+#                                            and gives it back (otherwise they must leave it alone)
 ip4_re='^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
 ip6_re='^[0-9A-Fa-f]*:[0-9A-Fa-f:]*$'
-link_dev='' link_mac='' link_dhcp='' link_addrs=() link_gws=() link_dns=()
+link_dev='' link_mac='' link_dhcp='' link_share='' link_addrs=() link_gws=() link_dns=()
 link_read() {
     local conf=$conf_dir/$1.link line key v vals n=0 gw4='' gw6=''
+    link_dev='' link_mac='' link_dhcp='' link_share='' link_addrs=() link_gws=() link_dns=()
     [[ -r $conf ]] || die "$conf is missing"
     while IFS= read -r line || [[ -n $line ]]; do
         n=$(( n + 1 ))
@@ -729,15 +747,16 @@ link_read() {
                     link_dns+=("$v")
                 done
                 ;;
-            DHCP)
+            DHCP|SHARE)
                 case ${vals[*],,} in
-                    yes|true|on|1)  link_dhcp=1 ;;
-                    no|false|off|0) link_dhcp='' ;;
-                    *)              die "$conf: DHCP is yes or no" ;;
+                    yes|true|on|1)  v=1 ;;
+                    no|false|off|0) v='' ;;
+                    *)              die "$conf: $key is yes or no" ;;
                 esac
+                if [[ $key == DHCP ]]; then link_dhcp=$v; else link_share=$v; fi
                 ;;
             *)
-                die "$conf: unknown key $key (known: DEVICE MAC ADDRESS GATEWAY DNS DHCP)"
+                die "$conf: unknown key $key (known: DEVICE MAC ADDRESS GATEWAY DNS DHCP SHARE)"
                 ;;
         esac
     done <"$conf"
@@ -748,6 +767,17 @@ link_read() {
     else
         (( ${#link_addrs[@]} )) || die "$conf: ADDRESS= or DHCP=yes is missing"
     fi
+}
+
+# link_shared TUNNEL – SHARE=yes in its configuration (for the list: a broken file is not an error here)
+link_shared() {
+    local f=$conf_dir/$1.link line v=''
+    [[ -r $f ]] || return 1
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%%#*}
+        [[ $line =~ ^[[:space:]]*SHARE[[:space:]]*=[[:space:]]*([^[:space:]]*) ]] && v=${BASH_REMATCH[1],,}
+    done <"$f"
+    [[ $v == @(yes|true|on|1) ]]
 }
 
 # link_mac_of DEVICE – its permanent MAC address when the driver reports one, else the current one. From ip's own
@@ -782,28 +812,31 @@ link_find() {
 # link_check – refuse a port that must not move: lo, a virtual device, Wi-Fi, a port of a bridge or bond, one that
 # carries VLANs or other devices, one the main network uses (a wrong DEVICE, or the network manager configured
 # it: moving it could cut the machine off) and one a network manager manages: whenever the tunnel is down, it
-# would configure the port – with the device on the desk's DHCP server even the main network's routes and DNS
-link_check() {
-    local dev=$link_dev s=/sys/class/net/$link_dev a state idx
+# would configure the port – with the device on the desk's DHCP server even the main network's routes and DNS.
+# SHARE=yes says the main network may use the port: then only the first checks apply.
+nm_running() { command -v nmcli >/dev/null && [[ $(timeout 5 nmcli -t -g RUNNING general 2>/dev/null) == running ]]; }
+link_check() {    # link_check TUNNEL
+    local name=$1 dev=$link_dev s=/sys/class/net/$link_dev a state idx
     [[ $dev != lo ]] || die "lo cannot be a tunnel's port"
     [[ -e $s/device ]] || die "$dev is not a network port of this machine but a virtual device – not supported"
     [[ ! -e $s/wireless && ! -e $s/phy80211 ]] || die "$dev is a Wi-Fi device – Wi-Fi ports are not supported yet"
     [[ ! -e $s/master ]] || die "$dev belongs to a bridge or bond – it cannot move on its own"
     a=$(compgen -G "$s/upper_*" | sed 's|.*/upper_||' | xargs) || a=
     [[ -z $a ]] || die "$dev carries other network devices ($a) – they would lose it"
+    [[ -z $link_share ]] || return 0
     a=$(ip -o address show dev "$dev" scope global | awk '{ print $4 }' | xargs)
-    [[ -z $a ]] || die "$dev is in use by the main network (address $a) – the network manager must leave the port to nslanes (README)"
+    [[ -z $a ]] || die "$dev is in use by the main network (address $a) – the network manager must leave the port to nslanes: nslanes --port $name keep, or SHARE=yes (README)"
     [[ -z $(ip route show default dev "$dev" 2>/dev/null; ip -6 route show default dev "$dev" 2>/dev/null) ]] ||
-        die "$dev carries a default route of the main network – the network manager must leave the port to nslanes (README)"
-    if command -v nmcli >/dev/null && [[ $(timeout 5 nmcli -t -g RUNNING general 2>/dev/null) == running ]]; then
+        die "$dev carries a default route of the main network – the network manager must leave the port to nslanes: nslanes --port $name keep, or SHARE=yes (README)"
+    if nm_running; then
         state=$(timeout 5 nmcli -t -g GENERAL.STATE device show "$dev" 2>/dev/null) || state=
         [[ -z $state || $state == 10* ]] ||
-            die "NetworkManager manages $dev – mark it unmanaged first (README), it would configure the port whenever the tunnel is down"
+            die "NetworkManager manages $dev – it would configure the port whenever the tunnel is down: nslanes --port $name keep, or SHARE=yes (README)"
     fi
     idx=$(<"$s/ifindex")
     if [[ -r /run/systemd/netif/links/$idx ]] && systemctl -q is-active systemd-networkd 2>/dev/null &&
         grep -qxE 'ADMIN_STATE=(configuring|configured|failed)' "/run/systemd/netif/links/$idx"; then
-        die "systemd-networkd manages $dev – mark it unmanaged first (README), it would configure the port whenever the tunnel is down"
+        die "systemd-networkd manages $dev – it would configure the port whenever the tunnel is down: make it leave the port alone, or SHARE=yes (README)"
     fi
 }
 
@@ -815,7 +848,7 @@ link_up() {
         die "dhcpcd is not installed (DHCP=yes needs it; on Debian and Ubuntu the package dhcpcd-base)"
     tunnel_down "$name"    # a port left in an unfinished namespace comes back first
     link_find
-    link_check
+    link_check "$name"
     dev=$link_dev
     mac=$(<"/sys/class/net/$dev/address")
     ns_create "$name"
@@ -846,6 +879,123 @@ link_up() {
         [[ -n $(ip -n "$name" -6 address show dev "$dev" tentative) ]] || break
         sleep 0.1
     done
+}
+
+# port_cmd TUNNEL share|keep – who has a network port while its tunnel is down. Root only: an administrator decides
+# (sudo with a password, not the group's rule), because a shared port lets the network manager configure whatever
+# is plugged in. keep: SHARE=no, and NetworkManager leaves the port alone – its entry in nm_conf, which nslanes
+# keeps (+=, so other files' lists stay). share: SHARE=yes, and the entry goes. Only NetworkManager is configured
+# here; for systemd-networkd it says what is left to do.
+nm_conf=/etc/NetworkManager/conf.d/90-nslanes.conf
+port_cmd() {
+    local name=$1 mode=$2 conf=$conf_dir/$1.link spec other='' dev='' mac='' d v line n=0 c out='' had=''
+    local specs=() keep=() words=() w o od om os state comment_re='^[[:space:]]*(#.*)?$'
+    [[ $mode == @(share|keep) ]] || die "usage: nslanes-helper port TUNNEL share|keep"
+    check_name "$name"
+    [[ $(tunnel_type "$name") == link ]] || die "$name is not a network port (TUNNEL.link)"
+    link_read "$name"
+    # the port as it is now: in the main network, or in the tunnel (recorded at its start)
+    if [[ -n $link_dev ]]; then
+        spec=interface-name:$link_dev dev=$link_dev
+        mac=$(link_mac_of "$dev")
+    else
+        spec=mac:$link_mac mac=$link_mac
+        for d in /sys/class/net/*; do
+            [[ -e $d/device ]] || continue
+            [[ $(<"$d/address") == "$mac" || $(link_mac_of "${d##*/}") == "$mac" ]] && dev=${d##*/}
+        done
+    fi
+    if [[ ( -z $mac || -z $dev ) && -r $tmp_dir/$name.port ]] && read -r d v _ <"$tmp_dir/$name.port"; then
+        dev=${dev:-$d} mac=${mac:-$v}
+    fi
+    # the same port by its other name: share removes both entries
+    if [[ -n $link_dev && -n $mac ]]; then other=mac:$mac; elif [[ -n $link_mac && -n $dev ]]; then other=interface-name:$dev; fi
+
+    lock
+    # nslanes' list for NetworkManager first: a file with more in it stops everything before anything changes
+    if [[ -d /etc/NetworkManager ]]; then
+        if [[ -e $nm_conf ]]; then
+            while IFS= read -r line || [[ -n $line ]]; do
+                n=$(( n + 1 ))
+                [[ $line =~ $comment_re || $line =~ ^[[:space:]]*\[keyfile\][[:space:]]*$ ]] && continue
+                [[ $line =~ ^[[:space:]]*unmanaged-devices[[:space:]]*\+?=(.*)$ ]] ||
+                    die "$nm_conf, line $n: more than the list of ports nslanes keeps there – move the rest to a file of your own"
+                IFS=';,' read -ra words <<<"${BASH_REMATCH[1]}"
+                for w in "${words[@]}"; do
+                    w=${w#"${w%%[![:space:]]*}"} w=${w%"${w##*[![:space:]]}"}
+                    [[ -n $w ]] && specs+=("$w")
+                done
+            done <"$nm_conf"
+        fi
+        for w in "${specs[@]}"; do
+            [[ ${w,,} == "${spec,,}" || ( -n $other && $mode == share && ${w,,} == "${other,,}" ) ]] || keep+=("$w")
+        done
+        [[ $mode == share ]] || keep+=("$spec")
+    fi
+    # SHARE= in the tunnel's configuration: the first such line, with its comment, or a new one at the end
+    if [[ $mode == share ]]; then v=yes; else v=no; fi
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $line =~ ^[[:space:]]*SHARE[[:space:]]*= ]]; then
+            [[ -z $had ]] || continue
+            had=1 c=
+            [[ $line != *'#'* ]] || c="    #${line#*#}"
+            line="SHARE=$v$c"
+        fi
+        out+=$line$'\n'
+    done <"$conf"
+    [[ -n $had ]] || out+="SHARE=$v"$'\n'
+    printf '%s' "$out" >"$conf"    # in place: owner and mode stay
+
+    if [[ -d /etc/NetworkManager ]]; then
+        if (( ${#keep[@]} )); then
+            mkdir -p "${nm_conf%/*}"
+            {
+                echo '# nslanes: network ports NetworkManager leaves to nslanes tunnels (nslanes --port TUNNEL keep|share)'
+                echo '[keyfile]'
+                echo "unmanaged-devices+=$(IFS=';'; echo "${keep[*]}")"
+            } >"$nm_conf"
+        else
+            rm -f -- "$nm_conf"
+        fi
+        if nm_running; then
+            if [[ $mode == keep && -n $dev && -e /sys/class/net/$dev ]]; then
+                # connected or connecting: NetworkManager lets go of it first, with its addresses, routes and DNS
+                state=$(timeout 5 nmcli -t -g GENERAL.STATE device show "$dev" 2>/dev/null) || state=
+                [[ -z $state || $state =~ ^(10|20|30)\  ]] || timeout 20 nmcli device disconnect "$dev" >/dev/null || true
+            fi
+            timeout 20 nmcli general reload conf ||
+                die "NetworkManager did not reload its configuration – sudo systemctl reload NetworkManager"
+            if [[ -n $dev && -e /sys/class/net/$dev ]]; then
+                if [[ $mode == share ]]; then
+                    timeout 5 nmcli device set "$dev" autoconnect yes 2>/dev/null || true
+                else
+                    for (( n = 0; n < 50; n++ )); do
+                        state=$(timeout 5 nmcli -t -g GENERAL.STATE device show "$dev" 2>/dev/null) || state=
+                        [[ -n $state && $state != 10* ]] || break
+                        sleep 0.1
+                    done
+                fi
+            fi
+        fi
+    fi
+    unlock
+
+    if [[ $mode == keep ]]; then
+        echo "$name: the port ${dev:-${spec#*:}} is for nslanes only – SHARE=no$([[ -d /etc/NetworkManager ]] && echo ", NetworkManager leaves it alone ($nm_conf)")"
+        ! systemctl -q is-active systemd-networkd 2>/dev/null ||
+            echo "systemd-networkd runs too: if one of its .network files matches the port, add one that leaves it alone ([Link] Unmanaged=yes, README)"
+    else
+        echo "$name: the port ${dev:-${spec#*:}} is shared – SHARE=yes$([[ -d /etc/NetworkManager ]] && echo ', NetworkManager uses it while no tunnel has it'), $name takes it when it starts"
+        # another tunnel on the same port that is not shared refuses the port while the main network has it
+        while read -r o _; do
+            [[ $o != "$name" ]] || continue
+            v=$( (link_read "$o"; echo "$link_dev|$link_mac|$link_share") 2>/dev/null ) || continue
+            IFS='|' read -r od om os <<<"$v"
+            [[ -z $os ]] || continue
+            [[ ( -n $od && ( $od == "$dev" || $od == "$link_dev" ) ) || ( -n $om && $om == "${mac:-$link_mac}" ) ]] || continue
+            echo "$o uses the same port without SHARE=yes: it refuses the port while the main network has it"
+        done < <(tunnels | awk '$2 == "link"')
+    fi
 }
 
 # link_dhcp_run TUNNEL – dhcpcd in the namespace for the life of the tunnel, a child of this process (its script
@@ -1312,6 +1462,10 @@ case $cmd in
         [[ $(tunnel_type "$1") == ovpn ]] || die "tunnel $1 is not an OpenVPN tunnel"
         require_ovpn_script "$1"
         ovpn_up "$1"
+        ;;
+    port)
+        (( $# == 2 )) || die "usage: nslanes-helper port TUNNEL share|keep"
+        port_cmd "$1" "$2"
         ;;
     link-hook)
         (( $# == 1 )) || die "usage: (dhcpcd's script, with NSLANES_LINK=TUNNEL)"

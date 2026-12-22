@@ -1,12 +1,14 @@
 #!/usr/bin/python3 -I
-"""dhcp-check.py PCAP FIRST NAME – what DHCP clients sent in a qemu filter-dump from the first packet of the
-address FIRST on (the first tunnel on the port; what the system's network manager sent before does not count):
-the options of their messages, and whether one carried the host name NAME (12), a vendor class (60) or a
-client identifier (61). nslanes' dhcpcd must send none of them."""
+"""dhcp-check.py PCAP FIRST LAST NAME – what DHCP clients sent in a qemu filter-dump from the first packet of the
+address FIRST on to the first packet of the address LAST (the tunnels on the port before the test shares it with
+the main network; what the system's network manager sends outside that does not count): the options of their
+messages, and whether one carried the host name NAME (12), a vendor class (60) or a client identifier (61).
+nslanes' dhcpcd must send none of them."""
 import struct
 import sys
 
-path, first, name = sys.argv[1], bytes(int(b) for b in sys.argv[2].split('.')), sys.argv[3].encode()
+path, name = sys.argv[1], sys.argv[4].encode()
+first, last = (bytes(int(b) for b in a.split('.')) for a in sys.argv[2:4])
 data = open(path, 'rb').read()
 off, msgs, seen, bad, started = 24, 0, set(), [], False
 while off + 16 <= len(data):
@@ -16,6 +18,8 @@ while off + 16 <= len(data):
     if len(pkt) < 42 or pkt[12:14] != b'\x08\x00':
         continue
     started = started or pkt[26:30] == first
+    if started and pkt[26:30] == last:
+        break
     if not started or pkt[23] != 17:
         continue
     ihl = (pkt[14] & 15) * 4

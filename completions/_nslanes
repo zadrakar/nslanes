@@ -1,7 +1,8 @@
 #compdef nslanes
 # SPDX-License-Identifier: MIT
 # zsh completion for nslanes: the options, the tunnel name (with its state), then the command and its own
-# arguments, as if written without "nslanes [-4|-6] TUNNEL" (like sudo); nslanes --proxy TUNNEL on|off.
+# arguments, as if written without "nslanes [-4|-6] TUNNEL" (like sudo); nslanes --proxy TUNNEL on|off,
+# nslanes --port TUNNEL keep|share.
 
 local -a tunnels opts
 local i=2
@@ -23,6 +24,15 @@ if [[ ${words[2]} == --proxy ]]; then
     esac
     return
 fi
+if [[ ${words[2]} == --port ]]; then
+    case $CURRENT in
+        3) tunnels=(${(f)"$(nslanes --port 2>/dev/null | sed -E 's/^([^ ]+) +/\1:/')"})
+           _describe -t tunnels 'network port tunnel' tunnels ;;
+        4) opts=('keep:the port only for nslanes, NetworkManager leaves it alone'
+                 'share:the main network uses the port while no tunnel has it'); _describe -t actions action opts ;;
+    esac
+    return
+fi
 
 # the options before the tunnel
 while (( i < CURRENT )) && [[ ${words[i]} == -* ]]; do
@@ -33,6 +43,7 @@ if (( CURRENT == i )); then
     if [[ $PREFIX == -* ]]; then
         opts=('-4:only IPv4' '-6:only IPv6' '--ipv4:only IPv4' '--ipv6:only IPv6' '--help:usage')
         (( CURRENT == 2 )) && opts+=('--proxy:SOCKS5 proxy into a tunnel (list, or TUNNEL on|off)'
+                                    '--port:network ports, only for nslanes or shared (list, or TUNNEL keep|share)'
                                     '--list:names of the tunnels' '--version:versions, whether -4/-6 work')
         _describe -t options option opts
         return

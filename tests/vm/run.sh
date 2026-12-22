@@ -25,8 +25,9 @@ for img in "$@"; do
 done
 wait
 if [[ $test == link ]]; then
-    # what nslanes' dhcpcd sent on the port: from the first tunnel there on (bench, 10.0.2.50)
+    # what nslanes' dhcpcd sent on the port: from the first tunnel there (bench, 10.0.2.50) to the one before the
+    # main network shares the port (mark, 10.0.2.49)
     for n in "${names[@]}"; do
-        echo "$n: $("$here/dhcp-check.py" "$out/$n-port.pcap" 10.0.2.50 "$n")"
+        echo "$n: $("$here/dhcp-check.py" "$out/$n-port.pcap" 10.0.2.50 10.0.2.49 "$n")"
     done
 fi

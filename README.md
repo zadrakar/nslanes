@@ -122,14 +122,18 @@ nslanes TUNNEL firefox …                # Firefox with the profile "nslanes"
 nslanes -4|-6 TUNNEL …                  # the program uses only IPv4 / only IPv6 (NSLANES_IP=4 or 6)
 nslanes --proxy                         # the proxies that are on, with their ports and state
 nslanes --proxy TUNNEL on|off           # a SOCKS5 proxy into the tunnel on 127.0.0.1:PORT
+nslanes --port                          # network ports: only for nslanes, or shared with the main network
+nslanes --port TUNNEL keep|share        # switch that (asks for your sudo password)
 nslanes --version                       # versions, and whether -4/-6 work here
 nslanes warp curl -s https://www.cloudflare.com/cdn-cgi/trace    # check: warp=on
 ```
 
-- **The menu** (`nslanes` in a terminal) shows each tunnel's type (wg / ovpn), state (up / down / failed), mode (permanent / on demand),
-  proxy and the programs running in it, refreshed every 2 s. Enter on a tunnel offers what makes sense now:
-  *start* / *stop* (stopping takes the network away from its programs), *stop+end* and *end* (end the programs:
-  TERM, after 5 s KILL), *permanent* / *on-demand*, *proxy-on* / *proxy-off*, *shell*, *firefox*.
+- **The menu** (`nslanes` in a terminal) shows each tunnel's type (wg / ovpn / link), state (up / down / failed),
+  mode (permanent / on demand), proxy and the programs running in it, under column headings, refreshed every
+  2 s; VPN tunnels come first and network ports after them, each in its own colour. Enter on a tunnel offers
+  what makes sense now: *start* / *stop* (stopping takes the network away from its programs), *stop+end* and
+  *end* (end the programs: TERM, after 5 s KILL), *permanent* / *on-demand*, *proxy-on* / *proxy-off*,
+  *share port* / *keep port* (network ports, below; asks for your sudo password), *shell*, *firefox*.
 - **On demand or permanent:** an on-demand tunnel comes up with the first program and goes down once nothing
   runs in it; a short-lived unit `nslanes-reap-TUNNEL` waits for processes that end later (Firefox). A
   permanent tunnel (*permanent* in the menu, or `systemctl enable nslanes@TUNNEL`) runs from boot.
@@ -292,19 +296,34 @@ ADDRESS=192.168.1.100/24     # static addresses, IPv4 and IPv6, with their prefi
 # /etc/nslanes/tunnels/xy.link – another network, as a computer plugged into it sees it
 MAC=00:e0:4c:68:00:01
 DHCP=yes                     # address, gateway and DNS from the network's DHCP server
+#SHARE=yes                   # the main network uses the port while no tunnel has it (below)
 ```
 
-- **The port belongs to nslanes.** The network manager must leave it alone, otherwise it configures the port
-  whenever the tunnel is down – with the desk device's DHCP server it could even route the main network or its
-  DNS there. nslanes refuses a port that NetworkManager or systemd-networkd manages, or that has an address or
-  a default route in the main network.
-  - NetworkManager: `/etc/NetworkManager/conf.d/90-nslanes.conf`, then `sudo systemctl reload NetworkManager`:
+- **Who has the port while the tunnel is down** – one of two, per tunnel:
+  - **only nslanes** (the default): the network manager leaves the port alone, so whatever is plugged in stays
+    unused until a tunnel takes it. Right for devices on the desk and foreign networks: a network manager would
+    configure the port from them – with the desk device's DHCP server it could even route the main network or
+    its DNS there. nslanes refuses a port that NetworkManager or systemd-networkd manages, or that has an
+    address or a default route in the main network;
+  - **shared** (`SHARE=yes`): the main network uses the port like any other while no tunnel has it – the cable
+    to your own router is an ordinary connection – and the tunnel takes it at start and gives it back when it
+    stops; the network manager configures it again within seconds. Meanwhile the main network has no cable
+    there: what went over it moves to another connection, or waits. Only for a cable whose other end you
+    trust: plug in a desk device while no tunnel runs and the main network configures itself from it. Another
+    tunnel on the same port without `SHARE=yes` refuses the port while the main network has it.
+
+  `nslanes --port TUNNEL keep|share` (*keep port* / *share port* in the menu) switches between them: it sets
+  `SHARE=` in the tunnel's file and, with NetworkManager, keeps the port in or out of
+  `/etc/NetworkManager/conf.d/90-nslanes.conf` and reloads NetworkManager. It asks for your sudo password – the
+  group's sudoers rule does not cover it, an administrator decides. By hand, or for other network managers:
+  - NetworkManager: that file, then `sudo nmcli general reload conf`:
     ```ini
     [keyfile]
-    unmanaged-devices=interface-name:enp1s0f0
+    unmanaged-devices+=interface-name:enp1s0f0
     ```
-    (several devices separated by `;`, or `mac:00:e0:4c:68:00:01`). `nmcli device set … managed no` is not
-    enough: NetworkManager forgets it when the port comes back from the tunnel and takes it as a new device;
+    (several devices separated by `;`, or `mac:00:e0:4c:68:00:01`; `+=` adds to lists from other files, `=`
+    would replace them). `nmcli device set … managed no` is not enough: NetworkManager forgets it when the port
+    comes back from the tunnel and takes it as a new device;
   - systemd-networkd: a `.network` file that matches the port, with `Unmanaged=yes` under `[Link]`;
   - dhcpcd as the machine's network manager (`dhcpcd.service`): `denyinterfaces enp1s0f0` in
     `/etc/dhcpcd.conf`.
@@ -326,7 +345,9 @@ DHCP=yes                     # address, gateway and DNS from the network's DHCP 
 - **Membership of the group `nslanes` is control over all tunnels:** a member can start and stop any tunnel
   (cutting other users' programs off) and open proxies that every local user can use.
 - A network port tunnel takes its port away from the main network while it runs; only ports that root
-  configured in `/etc/nslanes/tunnels` can be taken. With DHCP, dhcpcd reads what that network sends: its
+  configured in `/etc/nslanes/tunnels` can be taken. Whether the main network may use a port while no tunnel
+  has it (`nslanes --port`) is an administrator's decision: it needs sudo with a password, outside the group's
+  rule. With DHCP, dhcpcd reads what that network sends: its
   unprivileged part parses the packets, the helper runs as its script with `bash -p` (no functions or
   `BASH_ENV` from the environment), and its state lives in private, non-executable tmpfs in the tunnel.
 - The overview shows the programs of **all** users in a tunnel (`ip netns pids`), so members see other users'
