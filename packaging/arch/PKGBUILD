@@ -11,6 +11,7 @@ url='https://github.com/zadrakar/nslanes'
 license=(MIT)
 depends=(bash iproute2 util-linux systemd sudo)
 optdepends=('wireguard-tools: WireGuard tunnels'
+            'openvpn: OpenVPN tunnels'
             'microsocks: SOCKS5 proxy'
             'nftables: SOCKS5 proxy'
             'libnotify: errors as notifications when started without a terminal'

@@ -12,15 +12,22 @@
 #   --version                              "nslanes VERSION api N"
 # Called only from its own systemd units (refused anywhere else):
 #   up|down TUNNEL                         nslanes@TUNNEL.service
+#   ovpn-up TUNNEL …                       OpenVPN's up script inside nslanes@TUNNEL.service
 #   proxy TUNNEL                           nslanes-proxy@TUNNEL.service
 #   reap-start TUNNEL                      nslanes-proxy@TUNNEL.service (ExecStopPost)
 #   reap TUNNEL                            nslanes-reap-TUNNEL.service (transient, started by the helper)
 #
-# A tunnel is /etc/nslanes/tunnels/TUNNEL.conf in wg-quick format. The WireGuard interface wg-TUNNEL is created
-# in the main network, where its UDP socket stays, and is then moved into the namespace TUNNEL, which contains
-# only lo and the tunnel: when the tunnel goes down, programs in it have no network at all. The main network is
-# never changed. DNS and nsswitch for the namespace live in /etc/netns/TUNNEL/, which ip netns exec puts in
-# place of the files in /etc.
+# A tunnel is /etc/nslanes/tunnels/TUNNEL.conf (WireGuard, wg-quick format) or TUNNEL.ovpn (OpenVPN, with the
+# credentials in TUNNEL.auth when the provider needs them). The tunnel device (wg-TUNNEL, ov-TUNNEL) is created
+# in the main network, where the encrypted socket stays, and is then moved into the namespace TUNNEL, which
+# contains only lo and the tunnel: when the tunnel goes down, programs in it have no network at all. The main
+# network is never changed. DNS and nsswitch for the namespace live in /etc/netns/TUNNEL/, which ip netns exec
+# puts in place of the files in /etc.
+#
+# OpenVPN runs in the main network for the whole life of the tunnel, as a child of this helper (the unit's main
+# process); its up script (ovpn-up) moves the device into the namespace and configures it, at every reconnect.
+# The configuration is never given to OpenVPN as it is: a copy keeps only an allowlist of directives, because
+# others (up, plugin, management …) would run code as root or open the tunnel to other users.
 #
 # An on-demand tunnel comes up with the first program (or proxy connection) and goes down once nothing runs in
 # it: a watcher (reap, a transient unit) waits for processes that end later. A permanent one is enabled.
@@ -34,7 +41,7 @@ export PATH LC_ALL=C
 umask 022
 
 VERSION='@VERSION@'
-API=1
+API=2
 HELPER='@LIBEXECDIR@/nslanes-helper'
 
 conf_dir=/etc/nslanes/tunnels
@@ -45,8 +52,9 @@ tmp_dir=$run_dir/tmp             # per-run files of -4/-6, self-test
 lock_file=$runs_dir/.lock        # in a root-only directory: anyone who can open it could hold the lock
 paused_dir=$run_dir/paused       # proxies paused by "stop" (world-readable flags for nslanes; gone at reboot)
 owned_dir=$run_dir/owned         # namespaces nslanes created: <tunnel>; others of the same name are never touched
+ovpn_dir=$run_dir/ovpn           # root 0700: the sanitised copies of OpenVPN configurations
 dropin_dir=/etc/systemd/system   # the proxy's port: nslanes-proxy@TUNNEL.socket.d/port.conf
-name_re='^[a-z0-9][a-z0-9-]{0,11}$'    # the interface name wg-TUNNEL may have at most 15 characters
+name_re='^[a-z0-9][a-z0-9-]{0,11}$'    # the interface names wg-TUNNEL, ov-TUNNEL may have at most 15 characters
 nobody=65534                     # nobody/nogroup on Arch, Debian, Fedora
 
 die() { echo "nslanes: $*" >&2; exit 125; }
@@ -83,22 +91,39 @@ read_settings() {
 }
 
 # --- tunnels -------------------------------------------------------------------------------------------------
-tunnels() {
-    local f
-    for f in "$conf_dir"/*.conf; do
-        [[ -f $f ]] || continue
-        f=${f##*/}
-        f=${f%.conf}
-        if [[ $f =~ $name_re ]]; then
-            echo "$f"
-        fi
-    done
+# tunnel_type NAME – wg (NAME.conf), ovpn (NAME.ovpn), conflict (both: refused) or nothing
+tunnel_type() {
+    local wg='' ov=''
+    [[ -f $conf_dir/$1.conf ]] && wg=1
+    [[ -f $conf_dir/$1.ovpn ]] && ov=1
+    if [[ -n $wg && -n $ov ]]; then echo conflict
+    elif [[ -n $wg ]]; then echo wg
+    elif [[ -n $ov ]]; then echo ovpn
+    fi
 }
 
+# "NAME TYPE" per configured tunnel, sorted
+tunnels() {
+    local f n
+    local -A seen=()
+    for f in "$conf_dir"/*.conf "$conf_dir"/*.ovpn; do
+        [[ -f $f ]] || continue
+        n=${f##*/}
+        n=${n%.*}
+        [[ $n =~ $name_re && -z ${seen[$n]:-} ]] || continue
+        seen[$n]=1
+        echo "$n $(tunnel_type "$n")"
+    done | sort
+}
+tunnel_names() { tunnels | cut -d' ' -f1; }
+
 check_name() {
-    if ! [[ $1 =~ $name_re && -f $conf_dir/$1.conf ]]; then
-        die "unknown tunnel '$1' (available: $(tunnels | xargs))"
-    fi
+    [[ $1 =~ $name_re ]] || die "unknown tunnel '$1' (available: $(tunnel_names | xargs))"
+    case $(tunnel_type "$1") in
+        wg|ovpn) ;;
+        conflict) die "tunnel $1 has both $1.conf and $1.ovpn in $conf_dir – keep one of them" ;;
+        *)        die "unknown tunnel '$1' (available: $(tunnel_names | xargs))" ;;
+    esac
 }
 
 # The exclusive group of a tunnel (the prefix from EXCLUSIVE it starts with), or nothing
@@ -126,12 +151,22 @@ require_unit() {
     [[ $cg == "0::$want" && ( $$ == "$main" || $$ == "$ctl" ) ]] ||
         die "this subcommand runs only from its own unit ($unit)"
 }
+# OpenVPN's up script: in the tunnel's unit, a child of openvpn, which is a child of the unit's main process
+require_ovpn_script() {
+    local unit=nslanes@$1.service cg main stat gp
+    cg=$(</proc/self/cgroup)
+    main=$(env -u NOTIFY_SOCKET systemctl show -P MainPID "$unit" 2>/dev/null) || main=
+    stat=$(<"/proc/$PPID/stat") 2>/dev/null || stat=
+    read -r _ gp _ <<<"${stat##*) }"
+    [[ $cg == "0::$(tunnel_cgroup "$1")" && $(<"/proc/$PPID/comm") == openvpn && -n $main && $gp == "$main" ]] ||
+        die "this subcommand runs only as OpenVPN's up script in its own unit ($unit)"
+}
 tunnel_cgroup() { echo "/system.slice/system-nslanes.slice/nslanes@$1.service"; }
 proxy_cgroup()  { printf '%s\n' '/system.slice/system-nslanes\x2dproxy.slice/'"nslanes-proxy@$1.service"; }
 reap_cgroup()   { echo "/system.slice/nslanes-reap-$1.service"; }
 
 # --- locking, markers, watcher -------------------------------------------------------------------------------
-prepare_run_dir() { install -d -m 0755 "$run_dir" "$paused_dir"; install -d -m 0700 "$runs_dir" "$tmp_dir" "$owned_dir"; }
+prepare_run_dir() { install -d -m 0755 "$run_dir" "$paused_dir"; install -d -m 0700 "$runs_dir" "$tmp_dir" "$owned_dir" "$ovpn_dir"; }
 lock()   { prepare_run_dir; exec {lock_fd}>"$lock_file"; flock "$lock_fd"; }
 unlock() { exec {lock_fd}>&-; }
 
@@ -185,7 +220,7 @@ bring_up() {
     err=
     group=$(group_of "$name")
     if [[ -n $group ]]; then
-        for other in $(tunnels); do
+        for other in $(tunnel_names); do
             [[ $other != "$name" && $other == "$group"-* ]] || continue
             [[ -z $permanent ]] || systemctl disable -q "nslanes@$other.service" 2>/dev/null || true
             systemctl -q is-active "nslanes@$other.service" || continue
@@ -197,7 +232,8 @@ bring_up() {
         done
     fi
     if ! systemctl -q is-active "nslanes@$name.service"; then
-        if ! systemctl start "nslanes@$name.service"; then
+        # systemctl's own "Job for … failed" is not shown: the reason follows below
+        if ! systemctl start "nslanes@$name.service" 2>/dev/null; then
             # the reason, when the helper gave one in the unit
             msg=$(journalctl -q -o cat -n 5 -u "nslanes@$name.service" 2>/dev/null | sed -n 's/^nslanes: //p' | tail -n 1)
             err="tunnel $name failed to come up${msg:+: $msg} (journalctl -u nslanes@$name)"
@@ -251,9 +287,34 @@ nft_ensure() {
     nft_rules | ip netns exec "$1" nft -f -
 }
 
-tunnel_up() {
-    local name=$1 conf=$conf_dir/$1.conf iface=wg-$1 addrs dns mtu routes a cidr d lo hi search=()
+# ns_create TUNNEL – the namespace with lo, ping, nsswitch and the proxy's nftables rules (after removing
+# leftovers of an unfinished run of nslanes; objects of the same name that nslanes did not create stay)
+ns_create() {
+    local name=$1 iface lo hi
+    tunnel_down "$name"
+    [[ ! -e /run/netns/$name ]] || die "a network namespace $name exists already – remove it (ip netns delete $name) or rename the tunnel"
+    for iface in "wg-$name" "ov-$name"; do
+        ! ip link show "$iface" >/dev/null 2>&1 || die "an interface $iface exists already in the main network – remove it or rename the tunnel"
+    done
+    prepare_run_dir
+    : >"$owned_dir/$name"
+    ip netns add "$name"
+    ip -n "$name" link set lo up
+    # ping without root: a new namespace allows unprivileged ICMP sockets to nobody – copy the main network's
+    read -r lo hi </proc/sys/net/ipv4/ping_group_range
+    ip netns exec "$name" sysctl -qw "net.ipv4.ping_group_range=$lo $hi"
+    mkdir -p "/etc/netns/$name"
+    # without resolve and mdns, which would ask outside the tunnel
+    sed -E 's/^hosts:.*/hosts: files myhostname dns/' /etc/nsswitch.conf >"/etc/netns/$name/nsswitch.conf"
+    if command -v nft >/dev/null; then
+        nft_ensure "$name" || warn "nftables rules for the proxy could not be loaded in $name – its proxy stays closed"
+    fi
+}
+
+wg_up() {
+    local name=$1 conf=$conf_dir/$1.conf iface=wg-$1 addrs dns mtu routes a cidr d search=()
     [[ -r $conf ]] || die "$conf is missing"
+    command -v wg >/dev/null || die "wireguard-tools (wg) are not installed (WireGuard tunnels need them)"
     if grep -qiE '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown|Table|SaveConfig)[[:space:]]*=' "$conf"; then
         warn "$conf: PreUp/PostUp/PreDown/PostDown/Table/SaveConfig are ignored"
     fi
@@ -262,17 +323,7 @@ tunnel_up() {
     read -ra mtu <<<"$(interface_values mtu "$conf")"
     (( ${#addrs[@]} )) || die "$conf: Address is missing"
 
-    # leftovers of an unfinished run of nslanes go; objects of the same name that nslanes did not create stay
-    tunnel_down "$name"
-    [[ ! -e /run/netns/$name ]] || die "a network namespace $name exists already – remove it (ip netns delete $name) or rename the tunnel"
-    ! ip link show "$iface" >/dev/null 2>&1 || die "an interface $iface exists already in the main network – remove it or rename the tunnel"
-    prepare_run_dir
-    : >"$owned_dir/$name"
-    ip netns add "$name"
-    ip -n "$name" link set lo up
-    # ping without root: a new namespace allows unprivileged ICMP sockets to nobody – copy the main network's
-    read -r lo hi </proc/sys/net/ipv4/ping_group_range
-    ip netns exec "$name" sysctl -qw "net.ipv4.ping_group_range=$lo $hi"
+    ns_create "$name"
     ip link add "$iface" type wireguard
     wg setconf "$iface" <(wg-quick strip "$conf")
     routes=$(wg show "$iface" allowed-ips | cut -f2- | tr -s ' \t' '\n\n')
@@ -294,7 +345,6 @@ tunnel_up() {
         fi
     done
 
-    mkdir -p "/etc/netns/$name"
     {
         echo "# nslanes: DNS from $conf"
         for d in "${dns[@]}"; do
@@ -308,25 +358,273 @@ tunnel_up() {
             echo "search ${search[*]}"
         fi
     } >"/etc/netns/$name/resolv.conf"
-    # without resolve and mdns, which would ask outside the tunnel
-    sed -E 's/^hosts:.*/hosts: files myhostname dns/' /etc/nsswitch.conf >"/etc/netns/$name/nsswitch.conf"
     if (( ! ${#dns[@]} )); then
         warn "$conf has no DNS – names will not resolve in the tunnel"
     fi
-    if command -v nft >/dev/null; then
-        nft_ensure "$name" || warn "nftables rules for the proxy could not be loaded in $name – its proxy stays closed"
+}
+
+# --- OpenVPN -------------------------------------------------------------------------------------------------
+# OpenVPN never reads the provider's file, only a copy written here line by line from what is allowed: an
+# allowlist, not a denylist, because many directives run code as root (up, down, route-up, plugin, dns-updown …),
+# open OpenVPN to other users (management) or break the tunnel (dev, user, chroot, daemon …), and new versions
+# add more. Every line of the copy is short (OpenVPN reads lines in pieces of 255 bytes: the rest of a longer
+# line would count as a new one) and free of control characters; inside a key block only PEM, base64 or hex is
+# written, so a block can never end early or hide a directive.
+declare -A ovpn_keep=() ovpn_blocks=() ovpn_files=() ovpn_protos=()
+for w in client tls-client pull nobind remote-random remote-random-hostname port rport resolv-retry \
+    connect-retry connect-retry-max connect-timeout server-poll-timeout float explicit-exit-notify \
+    persist-key persist-tun persist-remote-ip cipher data-ciphers data-ciphers-fallback ncp-ciphers auth \
+    tls-version-min tls-version-max tls-cipher tls-ciphersuites tls-groups tls-timeout hand-window tran-window \
+    key-direction remote-cert-tls remote-cert-ku remote-cert-eku ns-cert-type verify-x509-name \
+    ping ping-restart ping-exit keepalive reneg-sec reneg-bytes reneg-pkts replay-window mute-replay-warnings \
+    tun-mtu tun-mtu-extra mssfix fragment mtu-disc sndbuf rcvbuf fast-io comp-lzo compress allow-compression \
+    mute auth-nocache pull-filter dhcp-option dns; do
+    ovpn_keep[$w]=1
+done
+# key material only inline: a file name could point at another tunnel's secrets, which OpenVPN would send
+for w in ca cert key tls-auth tls-crypt tls-crypt-v2 pkcs12 extra-certs; do ovpn_blocks[$w]=1 ovpn_files[$w]=1; done
+ovpn_files[crl-verify]=1
+# client protocols only (tcp-server would listen in the main network)
+for w in udp udp4 udp6 tcp tcp4 tcp6 tcp-client tcp4-client tcp6-client; do ovpn_protos[$w]=1; done
+unset w
+
+# ovpn_sanitise TUNNEL – writes the copy OpenVPN gets to $ovpn_dir/TUNNEL.conf (root, 0600); a leftover .tmp of
+# a refused configuration is removed by tunnel_down
+ovpn_sanitise() {
+    local name=$1 conf=$conf_dir/$1.ovpn out=$ovpn_dir/$1.conf line word rest tag='' skip='' auth=0 fd n=0
+    local dropped=() blocks=()
+    local -A seen=()
+    [[ -r $conf ]] || die "$conf is missing"
+    prepare_run_dir
+    (umask 077 && : >"$out.tmp")
+    exec {fd}>"$out.tmp"
+    # emit LINE – one line of the copy
+    emit() {
+        [[ ${#1} -lt 200 && ! $1 =~ [[:cntrl:]] ]] || die "$conf:$n: a line too long or with control characters – not taken"
+        printf '%s\n' "$1" >&"$fd"
+    }
+    while IFS= read -r line || [[ -n $line ]]; do
+        n=$(( n + 1 ))
+        line=${line%$'\r'}
+        line=${line//$'\t'/ }
+        if [[ -n $tag ]]; then                          # inside a block, up to its end tag
+            if [[ $line =~ ^\ *\</([a-z0-9-]+)\>\ *$ && ${BASH_REMATCH[1]} == "$tag" ]]; then
+                [[ -n $skip ]] || emit "</$tag>"
+                tag='' skip=''
+            elif [[ -z $skip ]]; then
+                if [[ $line =~ ^-----(BEGIN|END)\ [A-Za-z0-9\ ]{1,60}-----$ || $line =~ ^[A-Za-z0-9+/=]{1,100}$ ]]; then
+                    emit "$line"
+                elif [[ ! $line =~ ^\ *(#.*)?$ ]]; then  # comments and empty lines are left out
+                    die "$conf:$n: unexpected content in <$tag> – not taken"
+                fi
+            fi
+            continue
+        fi
+        line=${line#"${line%%[! ]*}"}                   # leading white space
+        [[ -z $line || $line == [\#\;]* ]] && continue
+        if [[ $line =~ ^\<([a-z0-9-]+)\>\ *$ ]]; then
+            tag=${BASH_REMATCH[1]}
+            if [[ -n ${ovpn_blocks[$tag]:-} ]]; then
+                emit "<$tag>"
+            else
+                skip=1
+                blocks+=("<$tag>")
+            fi
+            continue
+        fi
+        if [[ $line =~ ^(--)?([a-z0-9-]+)(\ +(.*))?$ ]]; then
+            word=${BASH_REMATCH[2]} rest=${BASH_REMATCH[4]:-}
+        else
+            word=${line%% *} rest=''
+        fi
+        rest=${rest%"${rest##*[! ]}"}                   # trailing white space
+        case $word in
+            auth-user-pass)                             # only TUNNEL.auth, whatever the file names
+                auth=1
+                [[ -f $conf_dir/$name.auth ]] ||
+                    die "$conf needs a user name and password: put them into $conf_dir/$name.auth (two lines, mode 600)"
+                emit "auth-user-pass $conf_dir/$name.auth"
+                ;;
+            remote)
+                [[ $rest =~ ^[A-Za-z0-9._:-]+(\ +[0-9]{1,5}(\ +([a-z0-9-]+))?)?$ ]] &&
+                    { [[ -z ${BASH_REMATCH[3]:-} ]] || [[ -n ${ovpn_protos[${BASH_REMATCH[3]}]:-} ]]; } ||
+                    die "$conf:$n: remote $rest – not a server address, port and client protocol"
+                emit "remote $rest"
+                ;;
+            proto)
+                [[ -n ${ovpn_protos[$rest]:-} ]] || die "$conf:$n: proto $rest is not a client protocol"
+                emit "proto $rest"
+                ;;
+            verb)                                       # higher levels log keys and packets to the journal
+                [[ $rest =~ ^[0-9]+$ ]] || die "$conf:$n: verb $rest"
+                (( 10#$rest <= 4 )) || rest=4
+                emit "verb $rest"
+                ;;
+            *)
+                if [[ -n ${ovpn_files[$word]:-} ]]; then
+                    die "$conf:$n: $word refers to a file – nslanes takes certificates and keys only inline (<$word>…</$word>)"
+                elif [[ -n ${ovpn_keep[$word]:-} ]]; then
+                    emit "$word${rest:+ $rest}"
+                elif [[ -z ${seen[$word]:-} ]]; then
+                    seen[$word]=1
+                    dropped+=("$word")
+                fi
+                ;;
+        esac
+    done <"$conf"
+    exec {fd}>&-
+    [[ -z $tag ]] || die "$conf: the block <$tag> does not end"
+    (( ${#dropped[@]} == 0 )) || warn "$conf: left out (not needed in a namespace, or not safe): ${dropped[*]}"
+    (( ${#blocks[@]} == 0 )) || warn "$conf: blocks left out: ${blocks[*]}"
+    (( auth )) || [[ ! -f $conf_dir/$name.auth ]] || warn "$conf_dir/$name.auth is not used: the configuration has no auth-user-pass"
+    mv -f "$out.tmp" "$out"
+}
+
+# ovpn_run TUNNEL – the namespace, then OpenVPN in the main network for the life of the tunnel. OpenVPN must not
+# notify systemd itself: it would name itself the main process, and when it then ended on its own, the unit
+# would stay "active (exited)" without a tunnel. Its up script reports ready instead; when OpenVPN ends, this
+# process ends with an error, so the unit fails and ExecStopPost cleans up.
+ovpn_run() {
+    local name=$1 rc args help line reason=''
+    command -v openvpn >/dev/null || die "openvpn is not installed (OpenVPN tunnels need it)"
+    ns_create "$name"
+    ovpn_sanitise "$name"
+    echo "# nslanes: DNS from the OpenVPN server of $name (written when it connects)" >"/etc/netns/$name/resolv.conf"
+    args=(--config "$ovpn_dir/$name.conf" --dev "ov-$name" --dev-type tun --persist-tun
+          --ifconfig-noexec --route-noexec --script-security 2 --up "$HELPER ovpn-up $name" --up-restart
+          --setenv NSLANES_NOTIFY_SOCKET "${NOTIFY_SOCKET:-}" --suppress-timestamps
+          --nobind --auth-retry none)
+    # --nobind: never listen in the main network. --auth-retry none: a refused password ends OpenVPN (and fails
+    # the unit) instead of asking for one or retrying for ever; "nointeract" would also slow every reconnect to 10 s.
+    help=$(openvpn --help 2>&1) || true
+    # data channel offload (OpenVPN ≥ 2.6) creates a device of its own kind: not tested in another namespace
+    [[ $help != *--disable-dco* ]] || args+=(--disable-dco)
+    # OpenVPN ≥ 2.7 would run its own DNS script, which changes the main network's DNS
+    [[ $help != *--dns-updown* ]] || args+=(--dns-updown disable)
+    # openvpn is a direct child of this process (its up script checks that; env execs it). Its output goes on
+    # to the journal unchanged, and the reason of a failure is kept for nslanes' own message; with lastpipe the
+    # loop runs in this shell.
+    shopt -s lastpipe
+    set +e
+    env -u NOTIFY_SOCKET openvpn "${args[@]}" </dev/null 2>&1 | while IFS= read -r line; do
+        printf '%s\n' "$line"
+        case $line in
+            *AUTH_FAILED*|*auth-failure*)   reason="the server refused the user name or password ($conf_dir/$name.auth)" ;;
+            *'Options error:'*)             reason="openvpn: ${line#*Options error: }" ;;
+            *'Exiting due to fatal error'*) [[ -n $reason ]] || reason="openvpn: fatal error" ;;
+        esac
+    done
+    rc=${PIPESTATUS[0]}
+    set -e
+    die "${reason:-openvpn ended (exit status $rc)}"
+}
+
+# netmask_prefix 255.255.255.0 → 24
+netmask_prefix() {
+    local o n=0 octets
+    IFS=. read -ra octets <<<"$1"
+    for o in "${octets[@]}"; do
+        case $o in
+            255) n=$(( n + 8 )) ;; 254) n=$(( n + 7 )) ;; 252) n=$(( n + 6 )) ;; 248) n=$(( n + 5 )) ;;
+            240) n=$(( n + 4 )) ;; 224) n=$(( n + 3 )) ;; 192) n=$(( n + 2 )) ;; 128) n=$(( n + 1 )) ;;
+        esac
+    done
+    echo "$n"
+}
+
+# ovpn_up TUNNEL – OpenVPN's up script, at the first connection and at every reconnect (the device stays):
+# move the device into the namespace, configure it from what the server pushed (OpenVPN's environment), default
+# routes through it, DNS; then report the tunnel ready. Pushed routes are not used: the namespace contains only
+# the tunnel, so default routes are all it needs.
+# shellcheck disable=SC2154    # script_type, dev, tun_mtu, ifconfig_* … are set by OpenVPN
+ovpn_up() {
+    local name=$1 iface=ov-$1 i v d n servers=() search=() ns=0 domains=()
+    local -A dup=()
+    [[ ${script_type:-} == up && ${dev:-} == "$iface" ]] || die "ovpn-up: not called by OpenVPN for $iface"
+    if ! ip -n "$name" link show "$iface" >/dev/null 2>&1; then
+        ip link set "$iface" netns "$name"
+    fi
+    # after SIGUSR1/ping-restart OpenVPN keeps the device (--persist-tun) and calls this with "restart" and the
+    # previous values, so removing the addresses would only take the routes away for a moment; if the server then
+    # pushes something else, OpenVPN replaces the device and calls this again with "init"
+    [[ ${script_context:-} == restart ]] || ip -n "$name" address flush dev "$iface"
+    if [[ ${tun_mtu:-} =~ ^[0-9]+$ ]]; then
+        ip -n "$name" link set "$iface" mtu "$tun_mtu"
+    fi
+    if [[ -n ${ifconfig_local:-} ]]; then
+        if [[ -n ${ifconfig_netmask:-} ]]; then         # topology subnet
+            ip -n "$name" -4 address replace "$ifconfig_local/$(netmask_prefix "$ifconfig_netmask")" dev "$iface"
+        elif [[ -n ${ifconfig_remote:-} ]]; then        # net30, p2p
+            ip -n "$name" -4 address replace "$ifconfig_local" peer "$ifconfig_remote" dev "$iface"
+        else
+            ip -n "$name" -4 address replace "$ifconfig_local/32" dev "$iface"
+        fi
+    fi
+    if [[ -n ${ifconfig_ipv6_local:-} ]]; then
+        ip -n "$name" -6 address replace "$ifconfig_ipv6_local/${ifconfig_ipv6_netbits:-128}" dev "$iface" nodad
+    fi
+    ip -n "$name" link set "$iface" up
+    [[ -n ${ifconfig_local:-}${ifconfig_ipv6_local:-} ]] || die "the server gave $iface no address"
+    [[ -z ${ifconfig_local:-} ]] || ip -n "$name" -4 route replace default dev "$iface"
+    [[ -z ${ifconfig_ipv6_local:-} ]] || ip -n "$name" -6 route replace default dev "$iface"
+
+    # DNS: the old form (dhcp-option DNS/DNS6/DOMAIN/DOMAIN-SEARCH in foreign_option_N) and the --dns form of
+    # OpenVPN ≥ 2.6 (dns_server_N_address_M, dns_search_domain_N); only well-formed values are written
+    for (( i = 1; ; i++ )); do
+        v=foreign_option_$i
+        [[ -n ${!v:-} ]] || break
+        read -r _ n d <<<"${!v}"
+        case $n in
+            DNS|DNS6)             servers+=("$d") ;;
+            DOMAIN|DOMAIN-SEARCH) search+=("$d") ;;
+        esac
+    done
+    for v in $(compgen -A variable dns_server_ | sort -V); do
+        [[ $v =~ ^dns_server_[0-9]+_address_[0-9]+$ ]] && servers+=("${!v}")
+    done
+    for v in $(compgen -A variable dns_search_domain_ | sort -V); do
+        search+=("${!v}")
+    done
+    # OpenVPN 2.6 also passes pushed --dns values in the old form: each value once
+    for d in "${search[@]}"; do
+        if [[ $d =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && -z ${dup["d $d"]:-} ]]; then
+            dup["d $d"]=1
+            domains+=("$d")
+        fi
+    done
+    {
+        echo "# nslanes: DNS from the OpenVPN server of $name"
+        for d in "${servers[@]}"; do
+            if [[ $d =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || $d =~ ^[0-9A-Fa-f:]+$ ]] && [[ -z ${dup["s $d"]:-} ]] && (( ns < 3 )); then
+                dup["s $d"]=1
+                echo "nameserver $d"
+                ns=$(( ns + 1 ))
+            fi
+        done
+        (( ${#domains[@]} == 0 )) || echo "search ${domains[*]}"
+    } >"$tmp_dir/$name.resolv"
+    # rewritten in place: programs already in the tunnel see the file through a bind mount of this inode
+    cat "$tmp_dir/$name.resolv" >"/etc/netns/$name/resolv.conf"
+    rm -f "$tmp_dir/$name.resolv"
+    (( ns )) || warn "the server of $name pushed no DNS server – names will not resolve in the tunnel"
+
+    if [[ -n ${NSLANES_NOTIFY_SOCKET:-} ]]; then
+        NOTIFY_SOCKET=$NSLANES_NOTIFY_SOCKET systemd-notify --ready \
+            --status="connected ${ifconfig_local:-}${ifconfig_ipv6_local:+ $ifconfig_ipv6_local}" || true
     fi
 }
 
 # Removes the tunnel only when nslanes created it (its mark in /run/nslanes/owned)
 tunnel_down() {
-    local name=$1 iface=wg-$1
+    local name=$1 iface
     [[ -e $owned_dir/$name ]] || return 0
-    ip -n "$name" link delete "$iface" 2>/dev/null || true    # programs inside lose the network at once
-    ip link delete "$iface" 2>/dev/null || true               # an unfinished start: still in the main network
+    for iface in "wg-$name" "ov-$name"; do
+        ip -n "$name" link delete "$iface" 2>/dev/null || true    # programs inside lose the network at once
+        ip link delete "$iface" 2>/dev/null || true               # an unfinished start: still in the main network
+    done
     ip netns delete "$name" 2>/dev/null || true
     rm -rf "/etc/netns/$name"
-    rm -f "$owned_dir/$name"
+    rm -f "$owned_dir/$name" "$ovpn_dir/$name.conf" "$ovpn_dir/$name.conf.tmp"
 }
 
 # --- -4 / -6 -------------------------------------------------------------------------------------------------
@@ -655,13 +953,27 @@ case $cmd in
         if [[ $cmd == up ]]; then check_name "$1"; else [[ $1 =~ $name_re ]] || die "invalid tunnel name: $1"; fi
         require_unit "$(tunnel_cgroup "$1")"
         if [[ $cmd == up ]]; then
-            trap 'tunnel_down "$1"' EXIT    # a failed start leaves nothing behind
-            tunnel_up "$1"
+            # a failed start leaves nothing behind (the trap runs where exit was called: not "$1" there)
+            tunnel=$1
+            trap 'tunnel_down "$tunnel"' EXIT
+            if [[ $(tunnel_type "$1") == ovpn ]]; then
+                ovpn_run "$1"               # for the life of the tunnel; never returns
+            fi
+            wg_up "$1"
             trap - EXIT
-            # the main process itself reports ready (NotifyAccess=main), then the unit stays active (exited)
+            # the main process itself reports ready, then the unit stays active (exited)
             exec systemd-notify --ready
         fi
         tunnel_down "$1"
+        ;;
+    ovpn-up)
+        # OpenVPN adds its own arguments (device, MTU, addresses, init|restart): the values come from its
+        # environment instead
+        (( $# >= 1 )) || die "usage: nslanes-helper ovpn-up TUNNEL"
+        check_name "$1"
+        [[ $(tunnel_type "$1") == ovpn ]] || die "tunnel $1 is not an OpenVPN tunnel"
+        require_ovpn_script "$1"
+        ovpn_up "$1"
         ;;
     proxy)
         (( $# == 1 )) || die "usage: nslanes-helper proxy TUNNEL"

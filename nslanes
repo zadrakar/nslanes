@@ -30,9 +30,9 @@
 #   nslanes -4 warp firefox                                          # a site that misbehaves over IPv6
 #   nslanes --proxy warp on && curl -x socks5h://127.0.0.1:1081 https://www.cloudflare.com/cdn-cgi/trace
 #
-# Tunnels are /etc/nslanes/tunnels/TUNNEL.conf (WireGuard, wg-quick format). An on-demand tunnel comes up with
-# the first program (or proxy connection) and goes down after the last one ends; a permanent one runs all the
-# time. The root work is done by nslanes-helper through sudo (members of the group nslanes); it switches back
+# Tunnels are /etc/nslanes/tunnels/TUNNEL.conf (WireGuard, wg-quick format) or TUNNEL.ovpn (OpenVPN, the user
+# name and password in TUNNEL.auth). An on-demand tunnel comes up with the first program (or proxy connection)
+# and goes down after the last one ends; a permanent one runs all the time. The root work is done by nslanes-helper through sudo (members of the group nslanes); it switches back
 # to you before running the program. Programs in a tunnel get NSLANES_TUNNEL=TUNNEL, with -4/-6 also
 # NSLANES_IP=4 or 6. Settings: /etc/nslanes/nslanes.conf.
 set -euo pipefail
@@ -87,8 +87,24 @@ check_helper() {
 h() { check_helper; sudo -n "$helper" "$@"; }
 
 # --- state of the tunnels ------------------------------------------------------------------------------------
-list_tunnels() { h list; }
+# The helper lists "NAME TYPE" (wg, ovpn; conflict = both files, refused); an older one only the names
+list_tunnels() { h list | cut -d' ' -f1; }
+# load_tunnels – tunnels=(NAME…), types[NAME]=TYPE, in the current shell
+tunnels=()
+declare -A types=()
+load_tunnels() {
+    local n t
+    check_helper
+    tunnels=() types=()
+    while read -r n t; do
+        tunnels+=("$n")
+        types[$n]=${t:-wg}
+    done < <(h list)
+}
 is_up() { systemctl -q is-active "nslanes@$1"; }
+# failed: the last start failed, or the tunnel ended on its own (OpenVPN exited); start tries again
+is_failed() { systemctl -q is-failed "nslanes@$1"; }
+state_of() { if is_up "$1"; then echo up; elif is_failed "$1"; then echo failed; else echo down; fi; }
 is_permanent() { systemctl -q is-enabled "nslanes@$1" 2>/dev/null; }
 pids_in() { ip netns pids "$1" 2>/dev/null || true; }
 
@@ -147,12 +163,13 @@ programs_in() {
 
 overview() {
     local t state mode
+    load_tunnels
     {
-        printf 'TUNNEL\tSTATE\tMODE\tPROXY\tPROGRAMS\n'
-        for t in $(list_tunnels); do
-            if is_up "$t"; then state=up; else state=down; fi
+        printf 'TUNNEL\tTYPE\tSTATE\tMODE\tPROXY\tPROGRAMS\n'
+        for t in "${tunnels[@]}"; do
+            state=$(state_of "$t")
             if is_permanent "$t"; then mode=permanent; else mode="on demand"; fi
-            printf '%s\t%s\t%s\t%s\t%s\n' "$t" "$state" "$mode" "$(proxy_text "$t")" "$(programs_in "$t")"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "${types[$t]}" "$state" "$mode" "$(proxy_text "$t")" "$(programs_in "$t")"
         done
     } | column -t -s $'\t'
 }
@@ -225,8 +242,12 @@ draw_main() {
     for i in "${!tunnels[@]}"; do
         t=${tunnels[i]}
         if (( i == sel )); then s="$(paint $ACC bold '❯')"; else s=' '; fi
-        s+=" $(( i + 1 ))  $(pad "$t" 12) "
-        if is_up "$t"; then s+="$(paint $G "$(pad up 6)")"; else s+="$(paint $DIM "$(pad down 6)")"; fi
+        s+=" $(( i + 1 ))  $(pad "$t" 12) $(paint $DIM "$(pad "${types[$t]}" 4)") "
+        case $(state_of "$t") in
+            up)     s+="$(paint $G "$(pad up 6)")" ;;
+            failed) s+="$(paint $R "$(pad failed 6)")" ;;
+            *)      s+="$(paint $DIM "$(pad down 6)")" ;;
+        esac
         if is_permanent "$t"; then s+=" $(pad permanent 11)"; else s+=" $(pad 'on demand' 11)"; fi
         p=$(proxy_text "$t")
         if [[ $p == "$none" ]]; then s+=" $(paint $DIM "$(pad "$p" 14)")"
@@ -277,7 +298,7 @@ tunnel_menu() {
         descs+=("a shell in the tunnel – exit it to come back here" "Firefox with the profile $ff_profile, in the background")
         (( sel < ${#items[@]} )) || sel=$(( ${#items[@]} - 1 ))
 
-        out=" $(paint $ACC bold "$t")  $(paint $DIM "$([[ -n $up ]] && echo up || echo down) · $([[ -n $perm ]] && echo permanent || echo 'on demand') · programs: ${progs:-none} · proxy: $proxy")"$'\e[K\n\e[K\n'
+        out=" $(paint $ACC bold "$t")  $(paint $DIM "${types[$t]} · $(state_of "$t") · $([[ -n $perm ]] && echo permanent || echo 'on demand') · programs: ${progs:-none} · proxy: $proxy")"$'\e[K\n\e[K\n'
         for i in "${!items[@]}"; do
             if (( i == sel )); then s="$(paint $ACC bold '❯')"; else s=' '; fi
             out+="$s $(( i + 1 ))  $(pad "${items[i]}" 10) ${descs[i]}"$'\e[K\n'
@@ -321,7 +342,7 @@ tunnel_menu() {
 
 menu() {
     local key sel=0
-    mapfile -t tunnels < <(list_tunnels)
+    load_tunnels
     (( ${#tunnels[@]} )) || die "no tunnels in /etc/nslanes/tunnels"
     msgs=()
     tty_saved=$(stty -g)
@@ -338,7 +359,7 @@ menu() {
             up|k) sel=$(( (sel - 1 + ${#tunnels[@]}) % ${#tunnels[@]} )) ;;
             down|j) sel=$(( (sel + 1) % ${#tunnels[@]} )) ;;
             [1-9]) (( key > ${#tunnels[@]} )) || sel=$(( key - 1 )) ;;
-            r) mapfile -t tunnels < <(list_tunnels); (( sel < ${#tunnels[@]} )) || sel=0 ;;
+            r) load_tunnels; (( sel < ${#tunnels[@]} )) || sel=0 ;;
             enter|right|l) tunnel_menu "${tunnels[sel]}"; printf '\e[H\e[2J' ;;
         esac
     done

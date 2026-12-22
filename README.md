@@ -11,8 +11,7 @@ nslanes --proxy warp on               # a SOCKS5 proxy into warp on 127.0.0.1, f
 nslanes                               # live overview of the tunnels; Enter on one offers its actions
 ```
 
-Tunnels are WireGuard (wg-quick configuration files as providers export them). OpenVPN support is planned
-for version 0.2.0.
+Tunnels are WireGuard (wg-quick configuration files) or OpenVPN (`.ovpn` files), as providers export them.
 
 ## Why it exists
 
@@ -39,8 +38,11 @@ everything else to the user (dadevel/wg-netns, namespaced-openvpn).
 - **Firefox integration:** its own profile in the tunnel, guarded against running in two places (otherwise a
   new window could open in an instance outside the tunnel).
 - **A live terminal menu** with the state of every tunnel, its programs and proxy.
+- **WireGuard and OpenVPN** behave the same: same commands, kill switch, proxy, `-4`/`-6`. OpenVPN
+  configurations are reduced to an allowlist of directives first, so a downloaded file cannot run commands
+  as root or change the main network's DNS.
 - **Small and auditable:** bash, iproute2, util-linux and systemd; configurations exactly as providers export
-  them (wgcf, Proton's WireGuard downloads).
+  them (wgcf, Proton's WireGuard and OpenVPN downloads).
 
 ## Quick start
 
@@ -56,7 +58,9 @@ nslanes proton-nl curl https://ipinfo.io
 
 - Linux with systemd (tested with 255–262) and the unified cgroup hierarchy (cgroup v2, the default since
   systemd 247), bash ≥ 5, iproute2, util-linux, sudo.
-- `wireguard-tools` (`wg`, `wg-quick strip`) and the WireGuard kernel module (in Linux since 5.6).
+- WireGuard tunnels: `wireguard-tools` (`wg`, `wg-quick strip`) and the WireGuard kernel module (in Linux
+  since 5.6).
+- OpenVPN tunnels: `openvpn` ≥ 2.6.
 - For the proxy: `microsocks`, `nftables`, `systemd-socket-proxyd` (part of systemd; Debian and Ubuntu ship
   it in the package `systemd`).
 - Optional: `libnotify` (errors as notifications when started from a launcher), Firefox, zsh or
@@ -65,14 +69,21 @@ nslanes proton-nl curl https://ipinfo.io
 - Building: `make`, `git` (for the version; or `make VERSION=x.y.z`).
 
 Tested on Arch Linux, Debian 13 and Ubuntu 24.04 (there `-4`/`-6` are refused: its util-linux 2.39 has no
-`setpriv --seccomp-filter`, which came with 2.40). Firefox from a snap (Ubuntu's default) or Flatpak and
-systems with SELinux or AppArmor policies are not tested.
+`setpriv --seccomp-filter`, which came with 2.40); OpenVPN 2.7 on Arch, 2.6 on Debian 13 and Ubuntu 24.04.
+Firefox from a snap (Ubuntu's default) or Flatpak and systems with SELinux or AppArmor policies are not tested.
 
 ### Tunnels
 
-A tunnel is `/etc/nslanes/tunnels/NAME.conf` (root, mode 600) in wg-quick format. `Address`, `DNS` and `MTU`
-are used; `PreUp`, `PostUp`, `Table` and similar wg-quick extensions are ignored. A name has at most 12
-characters: lowercase letters, digits and dashes.
+A tunnel is a file in `/etc/nslanes/tunnels/` (root, mode 600): `NAME.conf` for WireGuard or `NAME.ovpn` for
+OpenVPN – one of them per name. A name has at most 12 characters: lowercase letters, digits and dashes.
+
+- **WireGuard** (`NAME.conf`, wg-quick format): `Address`, `DNS` and `MTU` are used; `PreUp`, `PostUp`,
+  `Table` and similar wg-quick extensions are ignored.
+- **OpenVPN** (`NAME.ovpn`, a client configuration): the user name and password, when the provider needs them,
+  go into `NAME.auth` (two lines). Certificates and keys must be inline (`<ca>…</ca>`, as providers usually
+  export them); a configuration that names a file for them is refused. The address, DNS servers and MTU come
+  from the server; pushed routes are not used (the namespace has default routes through the tunnel). See
+  [OpenVPN configurations](#openvpn-configurations) for what is kept of the file.
 
 ```bash
 # Cloudflare WARP through wgcf (keep its account file private)
@@ -81,6 +92,12 @@ sudo install -m 600 wgcf-profile.conf /etc/nslanes/tunnels/warp.conf
 
 # Proton: account.protonvpn.com → Downloads → WireGuard configuration
 sudo install -m 600 ~/Downloads/NL-FREE-1.conf /etc/nslanes/tunnels/proton-nl.conf
+
+# Proton over OpenVPN: account.protonvpn.com → Downloads → OpenVPN configuration files; the OpenVPN user name
+# and password (Account → OpenVPN / IKEv2 username) into NAME.auth
+sudo install -m 600 ~/Downloads/no-free-1.protonvpn.udp.ovpn /etc/nslanes/tunnels/proton-no.ovpn
+sudo install -m 600 /dev/null /etc/nslanes/tunnels/proton-no.auth
+sudoedit /etc/nslanes/tunnels/proton-no.auth      # line 1 the user name, line 2 the password
 ```
 
 ## Usage
@@ -97,7 +114,7 @@ nslanes --version                       # versions, and whether -4/-6 work here
 nslanes warp curl -s https://www.cloudflare.com/cdn-cgi/trace    # check: warp=on
 ```
 
-- **The menu** (`nslanes` in a terminal) shows each tunnel's state (up / down), mode (permanent / on demand),
+- **The menu** (`nslanes` in a terminal) shows each tunnel's type (wg / ovpn), state (up / down / failed), mode (permanent / on demand),
   proxy and the programs running in it, refreshed every 2 s. Enter on a tunnel offers what makes sense now:
   *start* / *stop* (stopping takes the network away from its programs), *stop+end* and *end* (end the programs:
   TERM, after 5 s KILL), *permanent* / *on-demand*, *proxy-on* / *proxy-off*, *shell*, *firefox*.
@@ -173,9 +190,20 @@ it. Making one permanent makes the others of the group on demand.
   [wireguard.com/netns](https://www.wireguard.com/netns/)). Its UDP socket stays in the main network, so
   encrypted packets take the normal way (Wi-Fi roaming included), but programs in the namespace see only the
   tunnel. Routes come from `AllowedIPs`, like wg-quick.
-- **DNS:** each namespace has `/etc/netns/TUNNEL/resolv.conf` (from `DNS =`) and an `nsswitch.conf` without
-  `resolve` and `mdns`, which would ask outside the tunnel; `ip netns exec` puts them in place of the files in
-  `/etc`.
+- **OpenVPN** works the same way: `openvpn` runs in the main network for the life of the tunnel (a child of
+  the helper, in the same unit) and creates its tun device `ov-TUNNEL` there; its up script – the helper
+  again – moves the device into the namespace, gives it the pushed address (IPv4 and IPv6) and MTU, default
+  routes through it and the pushed DNS servers. It runs again after every reconnect: the device stays in
+  the namespace meanwhile (`--persist-tun`); when the server pushes a new address, OpenVPN replaces the
+  device and the tunnel has no network for about a second. Nothing leaks either way – the namespace has no
+  other way out. Data channel offload is off (`--disable-dco`). OpenVPN reconnects by itself when the network
+  drops; when it ends (a refused password, a fatal error, killed), the unit fails, the namespace is removed
+  and the tunnel shows as *failed* – it is not restarted automatically, not even a permanent one; *start*
+  tries again. A server that does not answer at all fails the start after systemd's start timeout (90 s by
+  default).
+- **DNS:** each namespace has `/etc/netns/TUNNEL/resolv.conf` (from `DNS =`, or what the OpenVPN server
+  pushes) and an `nsswitch.conf` without `resolve` and `mdns`, which would ask outside the tunnel;
+  `ip netns exec` puts them in place of the files in `/etc`.
 - **ping** works in the tunnel: the namespace gets the main network's `net.ipv4.ping_group_range`.
 - **Root work:** only root may enter a namespace. `nslanes` calls `nslanes-helper` through sudo (members of the
   group `nslanes`, `/etc/sudoers.d/50-nslanes`, only the user subcommands); the helper enters the namespace and
@@ -193,6 +221,33 @@ it. Making one permanent makes the others of the group on demand.
 | `/etc/sudoers.d/50-nslanes` | the group `nslanes` may run the helper's user subcommands |
 | `sysusers.d/nslanes.conf`, `tmpfiles.d/nslanes.conf` | the group, `/etc/nslanes/tunnels`, `/run/nslanes` |
 | `share/zsh/site-functions/_nslanes`, `share/bash-completion/completions/nslanes` | completion |
+
+## OpenVPN configurations
+
+OpenVPN never reads `NAME.ovpn` itself. It gets a copy in `/run/nslanes/ovpn/` (root only), written line by
+line from what is allowed: the directives a client needs to connect (`client`, `remote`, `proto`, `port`,
+`nobind`, `resolv-retry`, ciphers and TLS settings, `remote-cert-tls`, `verify-x509-name`, `ping*`, `keepalive`,
+`tun-mtu`, `mssfix`, compression, `verb`, `pull-filter`, `dhcp-option`, `dns` …) and the inline blocks `<ca>`,
+`<cert>`, `<key>`, `<tls-auth>`, `<tls-crypt>`, `<tls-crypt-v2>`, `<pkcs12>`, `<extra-certs>`.
+
+- Everything else is left out and named in the journal – for example `up`, `down`, `script-security` and
+  `setenv` from Proton's downloads, which would rewrite the main network's DNS.
+- Some values are checked or limited: `proto` and the protocol in `remote` must be a client protocol (no
+  `tcp-server`), `verb` is lowered to 4 (higher levels log keys), `auth-user-pass` always reads `NAME.auth`
+  whatever file it names, and a directive that names a key or certificate file is refused (it could point at
+  another tunnel's secrets, which OpenVPN would send to the server).
+- Every line of the copy is short and free of control characters, and inside a key block only PEM, base64
+  and hex lines are kept: OpenVPN reads a block in pieces of 255 bytes, so the end of a long line there would
+  otherwise count as a directive of its own.
+- The helper adds what it needs itself: its own device, `--script-security 2` for its own up script only,
+  `--ifconfig-noexec`, `--route-noexec`, `--nobind` (OpenVPN never listens in the main network),
+  `--auth-retry none` (a refused password ends the tunnel instead of asking or retrying), and
+  `--dns-updown disable` (OpenVPN ≥ 2.7 would otherwise change the main network's DNS).
+
+If a configuration does not connect without a directive that was left out, please open an issue: the list is
+extended rather than bypassed. The allowlist matters because many directives run commands as root (`up`,
+`down`, `route-up`, `plugin`, `dns-updown` …), open OpenVPN to other users (`management`) or write files, and
+new OpenVPN versions add more; a downloaded configuration is harmless even if it contains such lines.
 
 ## Security notes
 
@@ -212,6 +267,8 @@ it. Making one permanent makes the others of the group on demand.
 - sudo logs every command it runs, so the command lines of `nslanes TUNNEL COMMAND …` end up in the journal
   (secrets in arguments too). The sudoers file is meant for the usual `env_reset` defaults; do not combine
   it with `setenv` or `!env_reset`.
+- OpenVPN configurations are reduced to an allowlist of directives (above); their credentials stay in
+  `/etc/nslanes/tunnels/` (root only).
 - A namespace separates the network only; it is not a sandbox. Programs still see your files and desktop.
 
 Report vulnerabilities privately – see [SECURITY.md](SECURITY.md).
@@ -231,7 +288,13 @@ Report vulnerabilities privately – see [SECURITY.md](SECURITY.md).
 systemctl status nslanes@warp nslanes-proxy@warp.socket nslanes-proxy@warp
 journalctl -u nslanes@warp -u nslanes-proxy@warp -u nslanes-reap-warp
 sudo ip netns exec warp wg show
+journalctl -u nslanes@proton-no          # OpenVPN's own log, and what was left out of the configuration
+sudo ip -n proton-no address show ov-proton-no
 ```
+
+In OpenVPN's log, `sitnl_send: rtnl: generic error (-101): Network is unreachable` is harmless when the main
+network has no IPv6 route: OpenVPN looks for a default gateway it does not need here (routes are not
+executed).
 
 ## Uninstall
 
