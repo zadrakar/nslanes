@@ -8,10 +8,13 @@ nslanes warp firefox                  # a separate Firefox profile through Cloud
 nslanes proton-nl                     # a shell; whatever you start from it goes through the tunnel
 nslanes -4 warp curl https://…        # this program uses only IPv4 (-6: only IPv6)
 nslanes --proxy warp on               # a SOCKS5 proxy into warp on 127.0.0.1, for programs that stay outside
+nslanes lab firefox                   # only the device on the desk's cable (a network port, see below)
 nslanes                               # live overview of the tunnels; Enter on one offers its actions
 ```
 
-Tunnels are WireGuard (wg-quick configuration files) or OpenVPN (`.ovpn` files), as providers export them.
+Tunnels are WireGuard (wg-quick configuration files) or OpenVPN (`.ovpn` files), as providers export them – or a
+network port of the machine: programs in it then reach only what is on that cable, which the rest of the system
+does not see.
 
 ## Why it exists
 
@@ -41,6 +44,9 @@ everything else to the user (dadevel/wg-netns, namespaced-openvpn).
 - **WireGuard and OpenVPN** behave the same: same commands, kill switch, proxy, `-4`/`-6`. OpenVPN
   configurations are reduced to an allowlist of directives first, so a downloaded file cannot run commands
   as root or change the main network's DNS.
+- **Network ports too:** a port of the machine works as a tunnel – one program in the network on that cable
+  (a device on the desk with the same address as one in production, a colleague's network), the rest of the
+  system where it was.
 - **Small and auditable:** bash, iproute2, util-linux and systemd; configurations exactly as providers export
   them (wgcf, Proton's WireGuard and OpenVPN downloads).
 
@@ -61,6 +67,7 @@ nslanes proton-nl curl https://ipinfo.io
 - WireGuard tunnels: `wireguard-tools` (`wg`, `wg-quick strip`) and the WireGuard kernel module (in Linux
   since 5.6).
 - OpenVPN tunnels: `openvpn` ≥ 2.6.
+- Network ports with DHCP: `dhcpcd` (Debian and Ubuntu: `dhcpcd-base`).
 - For the proxy: `microsocks`, `nftables`, `systemd-socket-proxyd` (part of systemd; Debian and Ubuntu ship
   it in the package `systemd`).
 - Optional: `libnotify` (errors as notifications when started from a launcher), Firefox, zsh or
@@ -69,13 +76,14 @@ nslanes proton-nl curl https://ipinfo.io
 - Building: `make`, `git` (for the version; or `make VERSION=x.y.z`).
 
 Tested on Arch Linux, Debian 13 and Ubuntu 24.04 (there `-4`/`-6` are refused: its util-linux 2.39 has no
-`setpriv --seccomp-filter`, which came with 2.40); OpenVPN 2.7 on Arch, 2.6 on Debian 13 and Ubuntu 24.04.
+`setpriv --seccomp-filter`, which came with 2.40); OpenVPN 2.7 on Arch, 2.6 on Debian 13 and Ubuntu 24.04;
+network ports with dhcpcd 10.5 on Arch, 10.1 on Debian 13 and 10.0 on Ubuntu 24.04.
 Firefox from a snap (Ubuntu's default) or Flatpak and systems with SELinux or AppArmor policies are not tested.
 
 ### Tunnels
 
-A tunnel is a file in `/etc/nslanes/tunnels/` (root, mode 600): `NAME.conf` for WireGuard or `NAME.ovpn` for
-OpenVPN – one of them per name. A name has at most 12 characters: lowercase letters, digits and dashes.
+A tunnel is a file in `/etc/nslanes/tunnels/` (root, mode 600): `NAME.conf` for WireGuard, `NAME.ovpn` for
+OpenVPN or `NAME.link` for a network port – one of them per name. A name has at most 12 characters: lowercase letters, digits and dashes.
 
 - **WireGuard** (`NAME.conf`, wg-quick format): `Address`, `DNS` and `MTU` are used; `PreUp`, `PostUp`,
   `Table` and similar wg-quick extensions are ignored.
@@ -84,6 +92,8 @@ OpenVPN – one of them per name. A name has at most 12 characters: lowercase le
   export them); a configuration that names a file for them is refused. The address, DNS servers and MTU come
   from the server; pushed routes are not used (the namespace has default routes through the tunnel). See
   [OpenVPN configurations](#openvpn-configurations) for what is kept of the file.
+- **Network port** (`NAME.link`): the port and its addresses or `DHCP=yes`; see
+  [Network ports](#network-ports).
 
 ```bash
 # Cloudflare WARP through wgcf (keep its account file private)
@@ -201,6 +211,11 @@ it. Making one permanent makes the others of the group on demand.
   and the tunnel shows as *failed* – it is not restarted automatically, not even a permanent one; *start*
   tries again. A server that does not answer at all fails the start after systemd's start timeout (90 s by
   default).
+- **Network ports** (`NAME.link`): the helper moves the port itself into the namespace and sets its static
+  addresses, or runs `dhcpcd` there for the life of the tunnel (a child of the helper, with its own
+  `/run/dhcpcd` and the helper as its script, which writes the DNS servers and reports ready at the first
+  lease). When the tunnel goes down, the helper moves the port straight back – the kernel would do it only once
+  the namespace is destroyed, which a program still running there delays.
 - **DNS:** each namespace has `/etc/netns/TUNNEL/resolv.conf` (from `DNS =`, or what the OpenVPN server
   pushes) and an `nsswitch.conf` without `resolve` and `mdns`, which would ask outside the tunnel;
   `ip netns exec` puts them in place of the files in `/etc`.
@@ -249,10 +264,67 @@ extended rather than bypassed. The allowlist matters because many directives run
 `down`, `route-up`, `plugin`, `dns-updown` …), open OpenVPN to other users (`management`) or write files, and
 new OpenVPN versions add more; a downloaded configuration is harmless even if it contains such lines.
 
+## Network ports
+
+A tunnel can also be a network port of the machine, `NAME.link` – a built-in Ethernet port or a USB adapter.
+The whole port moves into the namespace:
+programs in the tunnel reach only what is on that cable, and the rest of the system does not see the port at
+all – not even when it has the same addresses as the main network. For example:
+
+- a spare firewall, switch or camera on the desk with the same address as the one in production: configure or
+  flash it from `nslanes lab firefox` while the main network – and the production device – stay as they are;
+- a colleague's network to look into, through a second port or a USB adapter, without leaving the network you
+  work in.
+
+```ini
+# /etc/nslanes/tunnels/lab.link – the device on the desk
+DEVICE=enp1s0f0              # the port; or MAC=… (a USB adapter's name can change with the USB socket)
+ADDRESS=192.168.1.100/24     # static addresses, IPv4 and IPv6, with their prefix length …
+#GATEWAY=192.168.1.1         # … and a default route, when the tunnel should reach further
+#DNS=192.168.1.1
+```
+
+```ini
+# /etc/nslanes/tunnels/xy.link – another network, as a computer plugged into it sees it
+MAC=00:e0:4c:68:00:01
+DHCP=yes                     # address, gateway and DNS from the network's DHCP server
+```
+
+- **The port belongs to nslanes.** The network manager must leave it alone, otherwise it configures the port
+  whenever the tunnel is down – with the desk device's DHCP server it could even route the main network or its
+  DNS there. nslanes refuses a port that NetworkManager or systemd-networkd manages, or that has an address or
+  a default route in the main network.
+  - NetworkManager: `/etc/NetworkManager/conf.d/90-nslanes.conf`, then `sudo systemctl reload NetworkManager`:
+    ```ini
+    [keyfile]
+    unmanaged-devices=interface-name:enp1s0f0
+    ```
+    (several devices separated by `;`, or `mac:00:e0:4c:68:00:01`). `nmcli device set … managed no` is not
+    enough: NetworkManager forgets it when the port comes back from the tunnel and takes it as a new device;
+  - systemd-networkd: a `.network` file that matches the port, with `Unmanaged=yes` under `[Link]`;
+  - dhcpcd as the machine's network manager (`dhcpcd.service`): `denyinterfaces enp1s0f0` in
+    `/etc/dhcpcd.conf`.
+- **DHCP** needs `dhcpcd` (Debian and Ubuntu: `dhcpcd-base`). It runs in the tunnel for the tunnel's life with
+  nslanes' own script: dhcpcd sets the address and routes, the DNS servers go only into the tunnel's
+  `resolv.conf`; dhcpcd's usual hooks, which would change the main network's DNS or the hostname, do not run.
+  It sends no host name and no vendor class (which would tell its version and the kernel's). DHCP gives IPv4;
+  IPv6 addresses come from router advertisements. Without a lease within 30 s the start fails.
+- **Down:** the port goes back to the main network without addresses, down and with its MTU.
+- **Without the cable** programs in the tunnel have no network; with DHCP the tunnel takes a lease again when
+  the cable returns. A USB adapter unplugged while the tunnel runs is not taken back by itself: stop and start
+  the tunnel.
+- Not supported yet: Wi-Fi (the whole radio would have to move into the namespace, with its own
+  `wpa_supplicant`) and virtual devices such as VLANs. Ports of a bridge or bond and ports that carry VLANs
+  or other devices are refused.
+
 ## Security notes
 
 - **Membership of the group `nslanes` is control over all tunnels:** a member can start and stop any tunnel
   (cutting other users' programs off) and open proxies that every local user can use.
+- A network port tunnel takes its port away from the main network while it runs; only ports that root
+  configured in `/etc/nslanes/tunnels` can be taken. With DHCP, dhcpcd reads what that network sends: its
+  unprivileged part parses the packets, the helper runs as its script with `bash -p` (no functions or
+  `BASH_ENV` from the environment), and its state lives in private, non-executable tmpfs in the tunnel.
 - The overview shows the programs of **all** users in a tunnel (`ip netns pids`), so members see other users'
   process names there.
 - The proxy is open to every local user (127.0.0.1, no password). It can reach the internet through the
@@ -290,6 +362,8 @@ journalctl -u nslanes@warp -u nslanes-proxy@warp -u nslanes-reap-warp
 sudo ip netns exec warp wg show
 journalctl -u nslanes@proton-no          # OpenVPN's own log, and what was left out of the configuration
 sudo ip -n proton-no address show ov-proton-no
+journalctl -u nslanes@lab                # a network port: dhcpcd's log, refusals
+sudo ip -n lab address show
 ```
 
 In OpenVPN's log, `sitnl_send: rtnl: generic error (-101): Network is unreachable` is harmless when the main
@@ -307,7 +381,8 @@ Then, if wanted: `sudo rm -r /etc/nslanes /etc/systemd/system/nslanes-proxy@*.so
 
 ## Releasing
 
-Tag `vX.Y.Z` and push it; in the AUR clone: update `pkgver`, `updpkgsums`, `makepkg --printsrcinfo > .SRCINFO`,
+Before: `make check`, the VM tests ([tests/vm](tests/vm/README.md): WireGuard, OpenVPN and network ports on
+Debian, Ubuntu and Arch) and a test on real hardware. Tag `vX.Y.Z` and push it; in the AUR clone: update `pkgver`, `updpkgsums`, `makepkg --printsrcinfo > .SRCINFO`,
 build in a clean chroot (`pkgctl build`), push.
 
 ## Licence

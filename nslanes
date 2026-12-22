@@ -30,11 +30,13 @@
 #   nslanes -4 warp firefox                                          # a site that misbehaves over IPv6
 #   nslanes --proxy warp on && curl -x socks5h://127.0.0.1:1081 https://www.cloudflare.com/cdn-cgi/trace
 #
-# Tunnels are /etc/nslanes/tunnels/TUNNEL.conf (WireGuard, wg-quick format) or TUNNEL.ovpn (OpenVPN, the user
-# name and password in TUNNEL.auth). An on-demand tunnel comes up with the first program (or proxy connection)
-# and goes down after the last one ends; a permanent one runs all the time. The root work is done by nslanes-helper through sudo (members of the group nslanes); it switches back
-# to you before running the program. Programs in a tunnel get NSLANES_TUNNEL=TUNNEL, with -4/-6 also
-# NSLANES_IP=4 or 6. Settings: /etc/nslanes/nslanes.conf.
+# Tunnels are /etc/nslanes/tunnels/TUNNEL.conf (WireGuard, wg-quick format), TUNNEL.ovpn (OpenVPN, the user
+# name and password in TUNNEL.auth) or TUNNEL.link (a network port of this machine with whatever is on its
+# cable, which the rest of the system does not see). An on-demand tunnel comes up with the first program (or
+# proxy connection) and goes down after the last one ends; a permanent one runs all the time. The root work is
+# done by nslanes-helper through sudo (members of the group nslanes); it switches back to you before running the
+# program. Programs in a tunnel get NSLANES_TUNNEL=TUNNEL, with -4/-6 also NSLANES_IP=4 or 6. Settings:
+# /etc/nslanes/nslanes.conf.
 set -euo pipefail
 
 VERSION='@VERSION@'
@@ -87,7 +89,7 @@ check_helper() {
 h() { check_helper; sudo -n "$helper" "$@"; }
 
 # --- state of the tunnels ------------------------------------------------------------------------------------
-# The helper lists "NAME TYPE" (wg, ovpn; conflict = both files, refused); an older one only the names
+# The helper lists "NAME TYPE" (wg, ovpn, link; conflict = several files, refused); an older one only the names
 list_tunnels() { h list | cut -d' ' -f1; }
 # load_tunnels – tunnels=(NAME…), types[NAME]=TYPE, in the current shell
 tunnels=()

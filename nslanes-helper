@@ -1,7 +1,10 @@
-#!/bin/bash
+#!/bin/bash -p
 # SPDX-License-Identifier: MIT
 #
 # nslanes-helper – the root part of nslanes: tunnels in network namespaces, programs in them, proxies
+#
+# bash -p: no functions or BASH_ENV from the environment. dhcpcd's script gets an environment its unprivileged
+# part builds from what the network sent; bash must not take code from it.
 #
 # Called by the user command nslanes through sudo (members of the group nslanes, see the sudoers file):
 #   run [-4|-6] TUNNEL COMMAND [ARGS...]   run a command in the tunnel as the calling user
@@ -13,6 +16,7 @@
 # Called only from its own systemd units (refused anywhere else):
 #   up|down TUNNEL                         nslanes@TUNNEL.service
 #   ovpn-up TUNNEL …                       OpenVPN's up script inside nslanes@TUNNEL.service
+#   (no arguments, NSLANES_LINK=TUNNEL)    dhcpcd's script inside nslanes@TUNNEL.service (a network port)
 #   proxy TUNNEL                           nslanes-proxy@TUNNEL.service
 #   reap-start TUNNEL                      nslanes-proxy@TUNNEL.service (ExecStopPost)
 #   reap TUNNEL                            nslanes-reap-TUNNEL.service (transient, started by the helper)
@@ -28,6 +32,11 @@
 # process); its up script (ovpn-up) moves the device into the namespace and configures it, at every reconnect.
 # The configuration is never given to OpenVPN as it is: a copy keeps only an allowlist of directives, because
 # others (up, plugin, management …) would run code as root or open the tunnel to other users.
+#
+# A tunnel can also be a network port of the machine, TUNNEL.link: the whole port moves into the namespace, so
+# programs there reach only the network on that cable, which the main network never sees (a device on the desk
+# with the same address as one in production, a colleague's network). Static addresses or DHCP: dhcpcd runs for
+# the life of the tunnel as a child of this helper, with this helper as its script.
 #
 # An on-demand tunnel comes up with the first program (or proxy connection) and goes down once nothing runs in
 # it: a watcher (reap, a transient unit) waits for processes that end later. A permanent one is enabled.
@@ -91,22 +100,31 @@ read_settings() {
 }
 
 # --- tunnels -------------------------------------------------------------------------------------------------
-# tunnel_type NAME – wg (NAME.conf), ovpn (NAME.ovpn), conflict (both: refused) or nothing
+# tunnel_type NAME – wg (NAME.conf), ovpn (NAME.ovpn), link (NAME.link, a network port), conflict (more than
+# one of them: refused) or nothing
+tunnel_files() {
+    local ext
+    for ext in conf ovpn link; do
+        [[ ! -f $conf_dir/$1.$ext ]] || echo "$1.$ext"
+    done
+}
 tunnel_type() {
-    local wg='' ov=''
-    [[ -f $conf_dir/$1.conf ]] && wg=1
-    [[ -f $conf_dir/$1.ovpn ]] && ov=1
-    if [[ -n $wg && -n $ov ]]; then echo conflict
-    elif [[ -n $wg ]]; then echo wg
-    elif [[ -n $ov ]]; then echo ovpn
-    fi
+    local files
+    files=$(tunnel_files "$1")
+    case $files in
+        '')          ;;
+        *$'\n'*)     echo conflict ;;
+        *.conf)      echo wg ;;
+        *.ovpn)      echo ovpn ;;
+        *.link)      echo link ;;
+    esac
 }
 
 # "NAME TYPE" per configured tunnel, sorted
 tunnels() {
     local f n
     local -A seen=()
-    for f in "$conf_dir"/*.conf "$conf_dir"/*.ovpn; do
+    for f in "$conf_dir"/*.conf "$conf_dir"/*.ovpn "$conf_dir"/*.link; do
         [[ -f $f ]] || continue
         n=${f##*/}
         n=${n%.*}
@@ -120,8 +138,8 @@ tunnel_names() { tunnels | cut -d' ' -f1; }
 check_name() {
     [[ $1 =~ $name_re ]] || die "unknown tunnel '$1' (available: $(tunnel_names | xargs))"
     case $(tunnel_type "$1") in
-        wg|ovpn) ;;
-        conflict) die "tunnel $1 has both $1.conf and $1.ovpn in $conf_dir – keep one of them" ;;
+        wg|ovpn|link) ;;
+        conflict) die "tunnel $1 has several configurations in $conf_dir ($(tunnel_files "$1" | xargs)) – keep one of them" ;;
         *)        die "unknown tunnel '$1' (available: $(tunnel_names | xargs))" ;;
     esac
 }
@@ -160,6 +178,22 @@ require_ovpn_script() {
     read -r _ gp _ <<<"${stat##*) }"
     [[ $cg == "0::$(tunnel_cgroup "$1")" && $(<"/proc/$PPID/comm") == openvpn && -n $main && $gp == "$main" ]] ||
         die "this subcommand runs only as OpenVPN's up script in its own unit ($unit)"
+}
+# dhcpcd's script (a network port): in the tunnel's unit, run by dhcpcd's privileged process, a child of the
+# dhcpcd that is a child of the unit's main process (one or two dhcpcd processes in between)
+require_dhcp_script() {
+    local unit=nslanes@$1.service cg main p=$PPID n=0 comm stat
+    cg=$(</proc/self/cgroup)
+    main=$(env -u NOTIFY_SOCKET systemctl show -P MainPID "$unit" 2>/dev/null) || main=
+    while (( n < 3 )); do
+        comm=$(<"/proc/$p/comm") 2>/dev/null || comm=
+        [[ $comm == dhcpcd ]] || break
+        stat=$(<"/proc/$p/stat") 2>/dev/null || stat=
+        read -r _ p _ <<<"${stat##*) }"
+        n=$(( n + 1 ))
+    done
+    [[ $cg == "0::$(tunnel_cgroup "$1")" ]] && (( n >= 1 )) && [[ -n $main && $p == "$main" ]] ||
+        die "this runs only as dhcpcd's script in the tunnel's own unit ($unit)"
 }
 tunnel_cgroup() { echo "/system.slice/system-nslanes.slice/nslanes@$1.service"; }
 proxy_cgroup()  { printf '%s\n' '/system.slice/system-nslanes\x2dproxy.slice/'"nslanes-proxy@$1.service"; }
@@ -327,7 +361,7 @@ wg_up() {
     ip link add "$iface" type wireguard
     wg setconf "$iface" <(wg-quick strip "$conf")
     routes=$(wg show "$iface" allowed-ips | cut -f2- | tr -s ' \t' '\n\n')
-    ip link set "$iface" netns "$name"
+    ip link set "$iface" netns "/run/netns/$name"    # a path: a bare name of digits would also be taken as a PID
     for a in "${addrs[@]}"; do
         ip -n "$name" address add "$a" dev "$iface"
     done
@@ -361,6 +395,34 @@ wg_up() {
     if (( ! ${#dns[@]} )); then
         warn "$conf has no DNS – names will not resolve in the tunnel"
     fi
+}
+
+# resolv_write TUNNEL HEADER "SERVER …" "DOMAIN …" – /etc/netns/TUNNEL/resolv.conf from what a VPN server pushed
+# or a DHCP server gave: only well-formed values, each once, at most 3 servers (glibc reads no more). Rewritten in
+# place: programs already in the tunnel see the file through a bind mount of this inode. Status 1 when no server
+# was written.
+resolv_write() {
+    local name=$1 out="# nslanes: $2"$'\n' d ns=0 servers=() domains=() search=()
+    local -A dup=()
+    read -ra servers <<<"$3"
+    read -ra domains <<<"${4:-}"
+    for d in "${servers[@]}"; do
+        if [[ $d =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || ( $d == *:* && $d =~ ^[0-9A-Fa-f:]+$ ) ]] &&
+            [[ -z ${dup["s $d"]:-} ]] && (( ns < 3 )); then
+            dup["s $d"]=1
+            out+="nameserver $d"$'\n'
+            ns=$(( ns + 1 ))
+        fi
+    done
+    for d in "${domains[@]}"; do
+        if [[ $d =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && -z ${dup["d $d"]:-} ]]; then
+            dup["d $d"]=1
+            search+=("$d")
+        fi
+    done
+    (( ${#search[@]} == 0 )) || out+="search ${search[*]}"$'\n'
+    printf '%s' "$out" >"/etc/netns/$name/resolv.conf" || die "/etc/netns/$name/resolv.conf cannot be written"
+    (( ns ))
 }
 
 # --- OpenVPN -------------------------------------------------------------------------------------------------
@@ -538,11 +600,10 @@ netmask_prefix() {
 # the tunnel, so default routes are all it needs.
 # shellcheck disable=SC2154    # script_type, dev, tun_mtu, ifconfig_* … are set by OpenVPN
 ovpn_up() {
-    local name=$1 iface=ov-$1 i v d n servers=() search=() ns=0 domains=()
-    local -A dup=()
+    local name=$1 iface=ov-$1 i v d n servers=() search=()
     [[ ${script_type:-} == up && ${dev:-} == "$iface" ]] || die "ovpn-up: not called by OpenVPN for $iface"
     if ! ip -n "$name" link show "$iface" >/dev/null 2>&1; then
-        ip link set "$iface" netns "$name"
+        ip link set "$iface" netns "/run/netns/$name"
     fi
     # after SIGUSR1/ping-restart OpenVPN keeps the device (--persist-tun) and calls this with "restart" and the
     # previous values, so removing the addresses would only take the routes away for a moment; if the server then
@@ -585,28 +646,9 @@ ovpn_up() {
     for v in $(compgen -A variable dns_search_domain_ | sort -V); do
         search+=("${!v}")
     done
-    # OpenVPN 2.6 also passes pushed --dns values in the old form: each value once
-    for d in "${search[@]}"; do
-        if [[ $d =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && -z ${dup["d $d"]:-} ]]; then
-            dup["d $d"]=1
-            domains+=("$d")
-        fi
-    done
-    {
-        echo "# nslanes: DNS from the OpenVPN server of $name"
-        for d in "${servers[@]}"; do
-            if [[ $d =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || $d =~ ^[0-9A-Fa-f:]+$ ]] && [[ -z ${dup["s $d"]:-} ]] && (( ns < 3 )); then
-                dup["s $d"]=1
-                echo "nameserver $d"
-                ns=$(( ns + 1 ))
-            fi
-        done
-        (( ${#domains[@]} == 0 )) || echo "search ${domains[*]}"
-    } >"$tmp_dir/$name.resolv"
-    # rewritten in place: programs already in the tunnel see the file through a bind mount of this inode
-    cat "$tmp_dir/$name.resolv" >"/etc/netns/$name/resolv.conf"
-    rm -f "$tmp_dir/$name.resolv"
-    (( ns )) || warn "the server of $name pushed no DNS server – names will not resolve in the tunnel"
+    # OpenVPN 2.6 also passes pushed --dns values in the old form: resolv_write keeps each value once
+    resolv_write "$name" "DNS from the OpenVPN server of $name" "${servers[*]}" "${search[*]}" ||
+        warn "the server of $name pushed no DNS server – names will not resolve in the tunnel"
 
     if [[ -n ${NSLANES_NOTIFY_SOCKET:-} ]]; then
         NOTIFY_SOCKET=$NSLANES_NOTIFY_SOCKET systemd-notify --ready \
@@ -614,17 +656,295 @@ ovpn_up() {
     fi
 }
 
+# --- network ports (TUNNEL.link) -----------------------------------------------------------------------------
+# The whole port moves into the namespace: the main network never sees it (no routes, addresses or DNS from it,
+# so the same addresses as elsewhere do not collide), and without the cable programs there have no network at
+# all. Whatever manages the network must leave the port alone (README). The configuration, read, never sourced:
+#   DEVICE=NAME or MAC=aa:bb:cc:dd:ee:ff     the port
+#   ADDRESS=ADDR/PREFIX … [GATEWAY=ADDR …]    static addresses (IPv4/IPv6); a default route per family
+#   DHCP=yes                                 address, gateway and DNS from the network (dhcpcd)
+#   DNS=ADDR …                               DNS servers (instead of DHCP's)
+ip4_re='^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
+ip6_re='^[0-9A-Fa-f]*:[0-9A-Fa-f:]*$'
+link_dev='' link_mac='' link_dhcp='' link_addrs=() link_gws=() link_dns=()
+link_read() {
+    local conf=$conf_dir/$1.link line key v vals n=0 gw4='' gw6=''
+    [[ -r $conf ]] || die "$conf is missing"
+    while IFS= read -r line || [[ -n $line ]]; do
+        n=$(( n + 1 ))
+        line=${line%%#*}
+        [[ $line =~ ^[[:space:]]*$ ]] && continue
+        [[ $line =~ ^[[:space:]]*([A-Z]+)[[:space:]]*=[[:space:]]*(.*[^[:space:]]|)[[:space:]]*$ ]] ||
+            die "$conf, line $n: not KEY=value"
+        key=${BASH_REMATCH[1]}
+        read -ra vals <<<"${BASH_REMATCH[2]//,/ }"
+        case $key in
+            DEVICE)
+                [[ ${#vals[@]} == 1 && ${vals[0]} =~ ^[A-Za-z0-9_.-]{1,15}$ ]] ||
+                    die "$conf: DEVICE takes the name of one network device"
+                link_dev=${vals[0]}
+                ;;
+            MAC)
+                [[ ${#vals[@]} == 1 && ${vals[0],,} =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] ||
+                    die "$conf: MAC takes one MAC address (aa:bb:cc:dd:ee:ff)"
+                link_mac=${vals[0],,}
+                ;;
+            ADDRESS)
+                for v in "${vals[@]}"; do
+                    [[ ${v%/*} =~ $ip4_re && ${v#*/} =~ ^[0-9]{1,2}$ ]] ||
+                        [[ ${v%/*} =~ $ip6_re && ${v#*/} =~ ^[0-9]{1,3}$ ]] ||
+                        die "$conf: ADDRESS takes addresses with their prefix length (192.168.1.100/24): $v"
+                    link_addrs+=("$v")
+                done
+                ;;
+            GATEWAY)
+                for v in "${vals[@]}"; do
+                    if [[ $v =~ $ip4_re ]]; then
+                        [[ -z $gw4 ]] || die "$conf: GATEWAY takes one IPv4 gateway at most"
+                        gw4=$v
+                    elif [[ $v =~ $ip6_re ]]; then
+                        [[ -z $gw6 ]] || die "$conf: GATEWAY takes one IPv6 gateway at most"
+                        gw6=$v
+                    else
+                        die "$conf: GATEWAY takes addresses: $v"
+                    fi
+                    link_gws+=("$v")
+                done
+                ;;
+            DNS)
+                for v in "${vals[@]}"; do
+                    [[ $v =~ $ip4_re || $v =~ $ip6_re ]] || die "$conf: DNS takes addresses of servers: $v"
+                    link_dns+=("$v")
+                done
+                ;;
+            DHCP)
+                case ${vals[*],,} in
+                    yes|true|on|1)  link_dhcp=1 ;;
+                    no|false|off|0) link_dhcp='' ;;
+                    *)              die "$conf: DHCP is yes or no" ;;
+                esac
+                ;;
+            *)
+                die "$conf: unknown key $key (known: DEVICE MAC ADDRESS GATEWAY DNS DHCP)"
+                ;;
+        esac
+    done <"$conf"
+    [[ -n $link_dev$link_mac ]] || die "$conf: DEVICE= or MAC= is missing (which port)"
+    [[ -z $link_dev || -z $link_mac ]] || die "$conf: DEVICE= and MAC= together – keep one"
+    if [[ -n $link_dhcp ]]; then
+        (( ${#link_addrs[@]} + ${#link_gws[@]} == 0 )) || die "$conf: DHCP=yes and ADDRESS/GATEWAY together – keep one"
+    else
+        (( ${#link_addrs[@]} )) || die "$conf: ADDRESS= or DHCP=yes is missing"
+    fi
+}
+
+# link_mac_of DEVICE – its permanent MAC address when the driver reports one, else the current one. From ip's own
+# part of the line: for a device with SR-IOV the line goes on with the MAC addresses of its virtual functions.
+link_mac_of() {
+    local line
+    line=$(ip -o link show dev "$1" 2>/dev/null) || return 0
+    line=${line%%" vf "*}
+    if [[ $line =~ \ permaddr\ ([0-9a-f:]{17}) || $line =~ \ link/ether\ ([0-9a-f:]{17}) ]]; then
+        echo "${BASH_REMATCH[1]}"
+    fi
+}
+
+# link_find – the port in the main network, by DEVICE= or MAC= (sets link_dev). Only a physical port (also on
+# USB): a virtual device with the same MAC address – a VLAN, a macvlan on the main network – is never taken.
+link_find() {
+    local d found=()
+    if [[ -n $link_mac ]]; then
+        for d in /sys/class/net/*; do
+            [[ -e $d/device ]] || continue
+            [[ $(<"$d/address") == "$link_mac" || $(link_mac_of "${d##*/}") == "$link_mac" ]] && found+=("${d##*/}")
+        done
+        (( ${#found[@]} )) ||
+            die "no network port with the MAC address $link_mac in the main network (not plugged in, or another tunnel has it)"
+        (( ${#found[@]} == 1 )) || die "several network ports have the MAC address $link_mac (${found[*]}) – name one with DEVICE="
+        link_dev=${found[0]}
+    fi
+    [[ $link_dev =~ ^[A-Za-z0-9_.-]{1,15}$ ]] && ip link show dev "$link_dev" >/dev/null 2>&1 ||
+        die "network device $link_dev is not in the main network (not plugged in, or another tunnel has it)"
+}
+
+# link_check – refuse a port that must not move: lo, a virtual device, Wi-Fi, a port of a bridge or bond, one that
+# carries VLANs or other devices, one the main network uses (a wrong DEVICE, or the network manager configured
+# it: moving it could cut the machine off) and one a network manager manages: whenever the tunnel is down, it
+# would configure the port – with the device on the desk's DHCP server even the main network's routes and DNS
+link_check() {
+    local dev=$link_dev s=/sys/class/net/$link_dev a state idx
+    [[ $dev != lo ]] || die "lo cannot be a tunnel's port"
+    [[ -e $s/device ]] || die "$dev is not a network port of this machine but a virtual device – not supported"
+    [[ ! -e $s/wireless && ! -e $s/phy80211 ]] || die "$dev is a Wi-Fi device – Wi-Fi ports are not supported yet"
+    [[ ! -e $s/master ]] || die "$dev belongs to a bridge or bond – it cannot move on its own"
+    a=$(compgen -G "$s/upper_*" | sed 's|.*/upper_||' | xargs) || a=
+    [[ -z $a ]] || die "$dev carries other network devices ($a) – they would lose it"
+    a=$(ip -o address show dev "$dev" scope global | awk '{ print $4 }' | xargs)
+    [[ -z $a ]] || die "$dev is in use by the main network (address $a) – the network manager must leave the port to nslanes (README)"
+    [[ -z $(ip route show default dev "$dev" 2>/dev/null; ip -6 route show default dev "$dev" 2>/dev/null) ]] ||
+        die "$dev carries a default route of the main network – the network manager must leave the port to nslanes (README)"
+    if command -v nmcli >/dev/null && [[ $(timeout 5 nmcli -t -g RUNNING general 2>/dev/null) == running ]]; then
+        state=$(timeout 5 nmcli -t -g GENERAL.STATE device show "$dev" 2>/dev/null) || state=
+        [[ -z $state || $state == 10* ]] ||
+            die "NetworkManager manages $dev – mark it unmanaged first (README), it would configure the port whenever the tunnel is down"
+    fi
+    idx=$(<"$s/ifindex")
+    if [[ -r /run/systemd/netif/links/$idx ]] && systemctl -q is-active systemd-networkd 2>/dev/null &&
+        grep -qxE 'ADMIN_STATE=(configuring|configured|failed)' "/run/systemd/netif/links/$idx"; then
+        die "systemd-networkd manages $dev – mark it unmanaged first (README), it would configure the port whenever the tunnel is down"
+    fi
+}
+
+# link_up TUNNEL – the port into the namespace, then static addresses, or DHCP for the life of the tunnel
+link_up() {
+    local name=$1 dev mac a gw i
+    link_read "$name"
+    [[ -z $link_dhcp ]] || command -v dhcpcd >/dev/null ||
+        die "dhcpcd is not installed (DHCP=yes needs it; on Debian and Ubuntu the package dhcpcd-base)"
+    tunnel_down "$name"    # a port left in an unfinished namespace comes back first
+    link_find
+    link_check
+    dev=$link_dev
+    mac=$(<"/sys/class/net/$dev/address")
+    ns_create "$name"
+    # remembered before the move: tunnel_down returns this port and nothing else, with its MTU
+    echo "$dev $mac $(<"/sys/class/net/$dev/mtu")" >"$tmp_dir/$name.port"
+    ip link set "$dev" netns "/run/netns/$name" || die "$dev cannot move into a network namespace"
+    # the device checked above, not another one that took its name in the meantime
+    [[ $(ip -n "$name" -o link show dev "$dev" 2>/dev/null) == *" link/ether $mac "* ]] ||
+        die "$dev changed while it was moving into the tunnel"
+    ip -n "$name" link set "$dev" up
+    for a in "${link_addrs[@]}"; do
+        ip -n "$name" address add "$a" dev "$dev" || die "$dev: the address $a was refused"
+    done
+    for gw in "${link_gws[@]}"; do
+        ip -n "$name" route add default via "$gw" dev "$dev" ||
+            die "$dev: the gateway $gw was refused (is it in the network of ADDRESS?)"
+    done
+    if (( ${#link_dns[@]} )); then
+        resolv_write "$name" "DNS from $conf_dir/$name.link" "${link_dns[*]}"
+    elif [[ -n $link_dhcp ]]; then
+        echo "# nslanes: DNS from the DHCP server on $dev (written with the lease)" >"/etc/netns/$name/resolv.conf"
+    else
+        echo "# nslanes: no DNS (DNS= in $conf_dir/$name.link)" >"/etc/netns/$name/resolv.conf"
+    fi
+    [[ -z $link_dhcp ]] || link_dhcp_run "$name"    # never returns
+    # an IPv6 address can be used once duplicate address detection is over (about a second with a cable)
+    for (( i = 0; i < 20; i++ )); do
+        [[ -n $(ip -n "$name" -6 address show dev "$dev" tentative) ]] || break
+        sleep 0.1
+    done
+}
+
+# link_dhcp_run TUNNEL – dhcpcd in the namespace for the life of the tunnel, a child of this process (its script
+# checks that). Its script is this helper, never dhcpcd-run-hooks, which would hand the DNS servers to the main
+# network's resolver and could set the machine's hostname. It gets its own empty /run/dhcpcd and /var/lib/dhcpcd
+# (tmpfs, nothing executable): a dhcpcd that manages the main network would otherwise receive the request, and
+# its privileged part, which writes there for the unprivileged one that reads the network, can reach nothing of
+# the main network's dhcpcd. No vendor class (dhcpcd would send its version and the kernel's) and no host name
+# are sent. dhcpcd keeps asking for ever (even with -t when it does not fork), so the first lease is waited for
+# here. dhcpcd logs to the journal itself.
+link_dhcp_run() {
+    local name=$1 dev=$link_dev conf=$tmp_dir/$1.dhcpcd.conf lease=$tmp_dir/$1.lease fd pid line last='' rc reason=''
+    local stopping=''
+    local start=$SECONDS
+    cat >"$conf" <<EOF
+# nslanes: DHCP on $dev for the tunnel $name. IPv4 only: the kernel takes IPv6 addresses from router advertisements.
+option domain_name_servers, domain_name, domain_search, classless_static_routes, interface_mtu
+require dhcp_server_identifier
+noipv4ll
+vendorclassid
+EOF
+    rm -f "$lease"
+    # -B no fork, -4 IPv4 only, -t 0 no timeout of its own, -f this configuration, -c this script, -e its environment
+    # shellcheck disable=SC2016    # expanded by sh
+    coproc DHCPCD {
+        exec env -u NOTIFY_SOCKET ip netns exec "$name" sh -c '
+            for d in /run/dhcpcd /var/lib/dhcpcd; do
+                mkdir -p "$d" && mount -t tmpfs -o mode=0755,size=1m,noexec,nosuid,nodev nslanes "$d" || exit 1
+            done
+            exec "$@"' sh \
+            dhcpcd -B -4 -t 0 -f "$conf" -c "$HELPER" -e "NSLANES_LINK=$name" \
+            -e "NSLANES_NOTIFY_SOCKET=${NOTIFY_SOCKET:-}" "$dev" </dev/null 2>&1
+    }
+    pid=$DHCPCD_PID
+    exec {fd}<&"${DHCPCD[0]}"
+    # From here on the unit's ExecStopPost cleans up, once dhcpcd has ended: on stop this process forwards the
+    # signal and waits, because dhcpcd's last calls of its script must still find it. (The EXIT trap of "up" would
+    # also run in the middle of the read below, with its empty IFS.)
+    trap - EXIT
+    trap 'stopping=1; kill -TERM "$pid" 2>/dev/null' TERM INT HUP
+    set +e
+    while :; do
+        # dhcpcd logs to the journal (syslog) itself: its copy on stderr is only kept for the message below;
+        # what its script (this helper) says goes to the journal from here
+        if IFS= read -r -t 1 -u "$fd" line; then
+            last=$line
+            [[ $line != nslanes:* ]] || printf '%s\n' "$line" >&2
+        elif (( $? > 128 )); then
+            if [[ -z $reason && ! -e $lease ]] && (( SECONDS - start >= 30 )); then
+                reason="no lease from a DHCP server on $dev within 30 s (is the cable plugged in, does that network have DHCP?)"
+                kill -TERM "$pid" 2>/dev/null
+            fi
+        else
+            break
+        fi
+    done
+    wait "$pid"
+    rc=$?
+    set -e
+    [[ -z $stopping ]] || exit 0
+    die "${reason:-dhcpcd ended (exit status $rc${last:+, last: $last})}"
+}
+
+# link_hook TUNNEL – dhcpcd's script, after dhcpcd itself has set the address and routes: DNS from the lease,
+# and ready at the first one
+# shellcheck disable=SC2154    # reason, interface and new_* are set by dhcpcd
+link_hook() {
+    local name=$1
+    link_read "$name"
+    case ${reason:-} in
+        BOUND|RENEW|REBIND|REBOOT|INFORM|STATIC)
+            if (( ${#link_dns[@]} == 0 )); then
+                resolv_write "$name" "DNS from the DHCP server on ${interface:-?}" "${new_domain_name_servers:-}" \
+                    "${new_domain_search:-${new_domain_name:-}}" ||
+                    warn "the DHCP server on ${interface:-?} gave no DNS server – names will not resolve in the tunnel"
+            fi
+            : >"$tmp_dir/$name.lease"
+            if [[ -n ${NSLANES_NOTIFY_SOCKET:-} ]]; then
+                NOTIFY_SOCKET=$NSLANES_NOTIFY_SOCKET systemd-notify --ready \
+                    --status="lease ${new_ip_address:-} on ${interface:-}" || true
+            fi
+            ;;
+        EXPIRE|NAK|NOCARRIER|RELEASE|STOP|DEPARTED)
+            (( ${#link_dns[@]} )) ||
+                echo "# nslanes: no lease on ${interface:-?} at the moment ($reason)" >"/etc/netns/$name/resolv.conf"
+            ;;
+    esac
+}
+
 # Removes the tunnel only when nslanes created it (its mark in /run/nslanes/owned)
 tunnel_down() {
-    local name=$1 iface
+    local name=$1 iface dev mac mtu IFS=$' \t\n'    # also from a trap that ran in the middle of IFS= read
     [[ -e $owned_dir/$name ]] || return 0
     for iface in "wg-$name" "ov-$name"; do
         ip -n "$name" link delete "$iface" 2>/dev/null || true    # programs inside lose the network at once
         ip link delete "$iface" 2>/dev/null || true               # an unfinished start: still in the main network
     done
+    # A network port goes back to the main network now, without addresses, down and with its MTU: the kernel would
+    # return it only when the namespace is destroyed, which a program still running there delays. Only the port
+    # link_up moved – by path: "netns 1" would mean a namespace called 1 before PID 1.
+    if [[ -r $tmp_dir/$name.port ]] && read -r dev mac mtu <"$tmp_dir/$name.port" &&
+        [[ $(ip -n "$name" -o link show dev "$dev" 2>/dev/null) == *" link/ether $mac "* ]]; then
+        ip -n "$name" address flush dev "$dev" 2>/dev/null || true
+        ip -n "$name" link set "$dev" down 2>/dev/null || true
+        [[ ! $mtu =~ ^[0-9]+$ ]] || ip -n "$name" link set "$dev" mtu "$mtu" 2>/dev/null || true
+        ip -n "$name" link set "$dev" netns /proc/1/ns/net 2>/dev/null || warn "$dev could not go back to the main network"
+    fi
     ip netns delete "$name" 2>/dev/null || true
     rm -rf "/etc/netns/$name"
-    rm -f "$owned_dir/$name" "$ovpn_dir/$name.conf" "$ovpn_dir/$name.conf.tmp"
+    rm -f "$owned_dir/$name" "$ovpn_dir/$name.conf" "$ovpn_dir/$name.conf.tmp" \
+        "$tmp_dir/$name.dhcpcd.conf" "$tmp_dir/$name.lease" "$tmp_dir/$name.port"
 }
 
 # --- -4 / -6 -------------------------------------------------------------------------------------------------
@@ -897,6 +1217,11 @@ run_cmd() {
 
 # --- main ----------------------------------------------------------------------------------------------------
 read_settings
+# dhcpcd runs its script without arguments; the tunnel comes from its -e (sudo never passes the environment on,
+# and link-hook checks who called it)
+if (( $# == 0 )) && [[ -n ${NSLANES_LINK:-} && -n ${reason:-} ]]; then
+    set -- link-hook "$NSLANES_LINK"
+fi
 cmd=${1:-}
 (( $# )) && shift
 case $cmd in
@@ -956,10 +1281,11 @@ case $cmd in
             # a failed start leaves nothing behind (the trap runs where exit was called: not "$1" there)
             tunnel=$1
             trap 'tunnel_down "$tunnel"' EXIT
-            if [[ $(tunnel_type "$1") == ovpn ]]; then
-                ovpn_run "$1"               # for the life of the tunnel; never returns
-            fi
-            wg_up "$1"
+            case $(tunnel_type "$1") in
+                ovpn) ovpn_run "$1" ;;      # for the life of the tunnel; never returns
+                link) link_up "$1" ;;       # with DHCP the same
+                *)    wg_up "$1" ;;
+            esac
             trap - EXIT
             # the main process itself reports ready, then the unit stays active (exited)
             exec systemd-notify --ready
@@ -974,6 +1300,13 @@ case $cmd in
         [[ $(tunnel_type "$1") == ovpn ]] || die "tunnel $1 is not an OpenVPN tunnel"
         require_ovpn_script "$1"
         ovpn_up "$1"
+        ;;
+    link-hook)
+        (( $# == 1 )) || die "usage: (dhcpcd's script, with NSLANES_LINK=TUNNEL)"
+        check_name "$1"
+        [[ $(tunnel_type "$1") == link ]] || die "tunnel $1 is not a network port"
+        require_dhcp_script "$1"
+        link_hook "$1"
         ;;
     proxy)
         (( $# == 1 )) || die "usage: nslanes-helper proxy TUNNEL"
