@@ -72,6 +72,9 @@ helper_api=
 check_helper() {
     local out
     [[ -z $helper_api ]] || return 0
+    # tunnels are systemd units: another init system (sysvinit on MX Linux or Devuan, OpenRC, runit) cannot run them
+    [[ -d /run/systemd/system ]] ||
+        die "this system does not run systemd as its init system – nslanes needs it (its tunnels are systemd units)"
     [[ -x $helper ]] || die "$helper is missing – nslanes is not installed completely"
     if ! out=$(sudo -n "$helper" --version 2>/dev/null); then
         if [[ " $(id -nG) " != *" nslanes "* ]]; then

@@ -5,33 +5,39 @@
 #                      main network cannot reach
 #   52:54:00:12:34:58  a hub port with nothing else on it: no DHCP
 # shellcheck disable=SC1091    # /etc/os-release of the VM
-exec > /dev/ttyS1 2>&1
+# output through a pipe to the second serial port: programs SELinux confines may write into a pipe,
+# not onto the port itself (the denial is not even logged)
+exec > >(exec cat >/dev/ttyS1) 2>&1
 echo "=== NSLANES-TEST START $(. /etc/os-release; echo "$PRETTY_NAME") $(uname -r)"
-export SYSTEMD_PAGER="" PAGER=cat
-r() { echo "--- $*"; "$@"; echo "[rc=$?]"; }
-T() { echo "--- tester: $1"; su - tester -c "$1"; echo "[rc=$?]"; }
+mkdir -p /root/src && tar xf /root/nslanes.tar -C /root/src || exit 1
+. /root/src/tests/vm/lib.sh || exit 1
+selinux_info
 H=/usr/local/libexec/nslanes-helper
-export DEBIAN_FRONTEND=noninteractive
-if command -v apt-get >/dev/null; then
-    apt-get -qq update >/dev/null && apt-get -qq install -y dhcpcd-base microsocks nftables make curl sudo >/dev/null 2>&1
-else    # Arch: the whole system up to date (no partial upgrades), the kernel stays (the VM runs this one)
-    pacman -Syu --noconfirm --needed --ignore linux dhcpcd microsocks nftables make curl sudo >/dev/null 2>&1
-fi; echo "packages rc=$?"
+pkgs dhcpcd microsocks nftables make curl sudo openssh-server
 echo "dhcpcd: $(dhcpcd --version | head -1); user: $(getent passwd dhcpcd)"
-useradd -m -s /bin/bash tester
-mkdir -p /root/src && tar xf /root/nslanes.tar -C /root/src && cd /root/src || exit 1
+add_tester
+cd /root/src || exit 1
 r make -s install VERSION=0.0.0-vmtest
 usermod -aG nslanes tester
 nic() { ip -o link | awk -v m="$1" '$0 ~ m { sub(":", "", $2); print $2 }'; }
 p2=$(nic 52:54:00:12:34:57) p3=$(nic 52:54:00:12:34:58) main=$(ip route show default | awk '{ print $5; exit }')
 echo "ports: p2=$p2 p3=$p3 main=$main"
-# the ports belong to nslanes, as the README says (Arch's cloud image lets networkd take every en* by DHCP)
+# the ports belong to nslanes, as the README says (Arch's cloud image lets networkd take every en* by DHCP,
+# NetworkManager takes every port anyway); what a manager did to them before is undone
+nm_ports() {    # nm_ports MAC… – the ports NetworkManager leaves alone
+    printf '[keyfile]\nunmanaged-devices=%s\n' "$(printf 'mac:%s;' "$@")" >/etc/NetworkManager/conf.d/90-nslanes.conf
+    systemctl reload NetworkManager; sleep 3
+}
 if systemctl -q is-active systemd-networkd; then
     printf '[Match]\nMACAddress=52:54:00:12:34:57 52:54:00:12:34:58\n[Link]\nUnmanaged=yes\n' >/etc/systemd/network/05-nslanes-ports.network
     networkctl reload; sleep 2
-    for d in "$p2" "$p3"; do ip address flush dev "$d"; ip link set "$d" down; done
     r networkctl list --no-legend
 fi
+if systemctl -q is-active NetworkManager; then
+    nm_ports 52:54:00:12:34:57 52:54:00:12:34:58
+    r nmcli -t -f DEVICE,STATE device
+fi
+for d in "$p2" "$p3"; do ip address flush dev "$d"; ip link set "$d" down; done
 t=/etc/nslanes/tunnels
 printf '# a device on the desk\nDEVICE=%s\nADDRESS=10.0.2.50/24\n' "$p2" >$t/bench.link
 printf '# the same port by its MAC address, a colleague'"'"'s network\nMAC=52:54:00:12:34:57\nDHCP=yes\n' >$t/xy.link
@@ -117,11 +123,20 @@ r ip link delete ghost0
 r ip link add link "$p3" name "$p3.7" type vlan id 7
 T 'nslanes nodhcp true'
 r ip link delete "$p3.7"
-printf '[Match]\nName=%s\n[Network]\nLinkLocalAddressing=no\n' "$p3" >/etc/systemd/network/04-nslanes-test.network
-networkctl reload; sleep 2
-r networkctl list --no-legend "$p3"
-T 'nslanes nodhcp true'
-rm /etc/systemd/network/04-nslanes-test.network; networkctl reload
+if systemctl -q is-active systemd-networkd; then    # a port networkd manages
+    printf '[Match]\nName=%s\n[Network]\nLinkLocalAddressing=no\n' "$p3" >/etc/systemd/network/04-nslanes-test.network
+    networkctl reload; sleep 2
+    r networkctl list --no-legend "$p3"
+    T 'nslanes nodhcp true'
+    rm /etc/systemd/network/04-nslanes-test.network; networkctl reload
+fi
+if systemctl -q is-active NetworkManager; then      # a port NetworkManager manages
+    nm_ports 52:54:00:12:34:57
+    r nmcli -t -f DEVICE,STATE device
+    T 'nslanes nodhcp true'
+    nm_ports 52:54:00:12:34:57 52:54:00:12:34:58
+    ip address flush dev "$p3"; ip link set "$p3" down
+fi
 T 'nslanes badkey true'
 r ip -br link
 r env NSLANES_LINK=xy reason=BOUND "$H"
@@ -138,4 +153,5 @@ echo '##### the main network is untouched'
 T 'nslanes'
 r systemctl --failed --no-legend
 r journalctl -b --no-pager -o cat -p warning -u 'nslanes*'
-echo "=== NSLANES-TEST END"
+denials
+end_test

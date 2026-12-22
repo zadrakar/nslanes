@@ -15,6 +15,9 @@ extra=${VMTEST_QEMU_EXTRA:-}; extra=${extra//@NAME@/$name}
 # the working tree with uncommitted changes; one VM at a time: git stash create takes the index lock
 ref=$(flock "$out/.git.lock" git -C "$repo" stash create); ref=${ref:-HEAD}
 git -C "$repo" archive --format=tar --prefix=./ "$ref" >"$w/nslanes.tar"
+# new files git does not know yet (stash create leaves them out)
+mapfile -t new < <(git -C "$repo" ls-files --others --exclude-standard)
+(( ${#new[@]} == 0 )) || tar -rf "$w/nslanes.tar" -C "$repo" --transform='s,^,./,' -- "${new[@]}"
 {
   echo '#cloud-config'
   echo 'write_files:'
@@ -23,7 +26,8 @@ git -C "$repo" archive --format=tar --prefix=./ "$ref" >"$w/nslanes.tar"
     echo "    content: $(base64 -w0 "${f%%:*}")"
   done
   echo 'runcmd:'
-  echo '  - [bash, /root/test.sh]'
+  # as a service: in the context a system gives its services, not in cloud-init's (SELinux)
+  echo '  - [systemd-run, --quiet, --wait, --collect, --unit=nslanes-vmtest, bash, /root/test.sh]'
   echo '  - [poweroff]'
 } >"$w/seed/user-data"
 printf 'instance-id: %s\nlocal-hostname: %s\n' "$name" "$name" >"$w/seed/meta-data"

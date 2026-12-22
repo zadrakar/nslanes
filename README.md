@@ -62,8 +62,8 @@ nslanes proton-nl curl https://ipinfo.io
 
 ### Requirements
 
-- Linux with systemd (tested with 255–262) and the unified cgroup hierarchy (cgroup v2, the default since
-  systemd 247), bash ≥ 5, iproute2, util-linux, sudo.
+- Linux with systemd as the init system (tested with 249–262) and the unified cgroup hierarchy (cgroup v2, the
+  default since systemd 247), bash ≥ 5, iproute2, util-linux, sudo.
 - WireGuard tunnels: `wireguard-tools` (`wg`, `wg-quick strip`) and the WireGuard kernel module (in Linux
   since 5.6).
 - OpenVPN tunnels: `openvpn` ≥ 2.6.
@@ -75,10 +75,12 @@ nslanes proton-nl curl https://ipinfo.io
 - `-4`/`-6` are optional and need more (see below); nslanes checks them on each machine.
 - Building: `make`, `git` (for the version; or `make VERSION=x.y.z`).
 
-Tested on Arch Linux, Debian 13 and Ubuntu 24.04 (there `-4`/`-6` are refused: its util-linux 2.39 has no
-`setpriv --seccomp-filter`, which came with 2.40); OpenVPN 2.7 on Arch, 2.6 on Debian 13 and Ubuntu 24.04;
-network ports with dhcpcd 10.5 on Arch, 10.1 on Debian 13 and 10.0 on Ubuntu 24.04.
-Firefox from a snap (Ubuntu's default) or Flatpak and systems with SELinux or AppArmor policies are not tested.
+Tested daily on Arch Linux, and in VMs ([tests/vm](tests/vm/README.md)) on Arch, Debian 13, Fedora 45, openSUSE
+Tumbleweed, Ubuntu 24.04 and Ubuntu 22.04 – with SELinux enforcing on Fedora and openSUSE and AppArmor on Debian
+and Ubuntu, nothing denied. On Ubuntu `-4`/`-6` are refused: util-linux 2.39 and older have no
+`setpriv --seccomp-filter`, which came with 2.40. OpenVPN 2.5 to 2.7 (2.5 knows no `dns` directive: DNS from
+`dhcp-option` only); network ports with dhcpcd 7.1 to 10.5. Firefox from a snap (Ubuntu's default) or Flatpak is
+not tested.
 
 ### Tunnels
 
@@ -218,7 +220,9 @@ it. Making one permanent makes the others of the group on demand.
   the namespace is destroyed, which a program still running there delays.
 - **DNS:** each namespace has `/etc/netns/TUNNEL/resolv.conf` (from `DNS =`, or what the OpenVPN server
   pushes) and an `nsswitch.conf` without `resolve` and `mdns`, which would ask outside the tunnel;
-  `ip netns exec` puts them in place of the files in `/etc`.
+  `ip netns exec` puts them in place of the files in `/etc`. Where `/etc/nsswitch.conf` does not exist (openSUSE
+  keeps the default in `/usr/etc`), there is nothing to replace: nslanes refuses to start a tunnel if that
+  default asks anything but `files`, `dns` and `myhostname` – copy it to `/etc/nsswitch.conf` then.
 - **ping** works in the tunnel: the namespace gets the main network's `net.ipv4.ping_group_range`.
 - **Root work:** only root may enter a namespace. `nslanes` calls `nslanes-helper` through sudo (members of the
   group `nslanes`, `/etc/sudoers.d/50-nslanes`, only the user subcommands); the helper enters the namespace and
@@ -370,6 +374,15 @@ In OpenVPN's log, `sitnl_send: rtnl: generic error (-101): Network is unreachabl
 network has no IPv6 route: OpenVPN looks for a default gateway it does not need here (routes are not
 executed).
 
+`mount of /sys failed: Permission denied` (SELinux) comes from `ip netns exec` when the directory `/sys`
+underneath the mounted sysfs has a wrong label – cloud images, or a system relabelled while running. In the VM
+tests it hit only commands started from system contexts (cloud-init, `systemd-run`), never from a user's login
+or nslanes' own units. The label the policy wants:
+
+```bash
+sudo mount --bind / /mnt && sudo chcon "$(matchpathcon -n /sys)" /mnt/sys; sudo umount /mnt
+```
+
 ## Uninstall
 
 ```bash
@@ -381,9 +394,9 @@ Then, if wanted: `sudo rm -r /etc/nslanes /etc/systemd/system/nslanes-proxy@*.so
 
 ## Releasing
 
-Before: `make check`, the VM tests ([tests/vm](tests/vm/README.md): WireGuard, OpenVPN and network ports on
-Debian, Ubuntu and Arch) and a test on real hardware. Tag `vX.Y.Z` and push it; in the AUR clone: update `pkgver`, `updpkgsums`, `makepkg --printsrcinfo > .SRCINFO`,
-build in a clean chroot (`pkgctl build`), push.
+Before: `make check`, the VM tests ([tests/vm](tests/vm/README.md): WireGuard, OpenVPN and network ports on six
+distributions) and a test on real hardware. Tag `vX.Y.Z` and push it; in the AUR clone: update `pkgver`,
+`updpkgsums`, `makepkg --printsrcinfo > .SRCINFO`, build in a clean chroot (`pkgctl build`), push.
 
 ## Licence
 

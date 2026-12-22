@@ -26,7 +26,7 @@
 # in the main network, where the encrypted socket stays, and is then moved into the namespace TUNNEL, which
 # contains only lo and the tunnel: when the tunnel goes down, programs in it have no network at all. The main
 # network is never changed. DNS and nsswitch for the namespace live in /etc/netns/TUNNEL/, which ip netns exec
-# puts in place of the files in /etc.
+# puts in place of the files in /etc (a system without /etc/nsswitch.conf keeps its default: nslanes checks it).
 #
 # OpenVPN runs in the main network for the whole life of the tunnel, as a child of this helper (the unit's main
 # process); its up script (ovpn-up) moves the device into the namespace and configures it, at every reconnect.
@@ -324,7 +324,7 @@ nft_ensure() {
 # ns_create TUNNEL – the namespace with lo, ping, nsswitch and the proxy's nftables rules (after removing
 # leftovers of an unfinished run of nslanes; objects of the same name that nslanes did not create stay)
 ns_create() {
-    local name=$1 iface lo hi
+    local name=$1 iface lo hi w words=()
     tunnel_down "$name"
     [[ ! -e /run/netns/$name ]] || die "a network namespace $name exists already – remove it (ip netns delete $name) or rename the tunnel"
     for iface in "wg-$name" "ov-$name"; do
@@ -338,8 +338,17 @@ ns_create() {
     read -r lo hi </proc/sys/net/ipv4/ping_group_range
     ip netns exec "$name" sysctl -qw "net.ipv4.ping_group_range=$lo $hi"
     mkdir -p "/etc/netns/$name"
-    # without resolve and mdns, which would ask outside the tunnel
-    sed -E 's/^hosts:.*/hosts: files myhostname dns/' /etc/nsswitch.conf >"/etc/netns/$name/nsswitch.conf"
+    # without resolve and mdns, which would ask outside the tunnel. ip netns exec replaces only files that exist in
+    # /etc: a system that keeps the default in /usr/etc alone (openSUSE) must not ask outside in that default.
+    if [[ -e /etc/nsswitch.conf ]]; then
+        sed -E 's/^hosts:.*/hosts: files myhostname dns/' /etc/nsswitch.conf >"/etc/netns/$name/nsswitch.conf"
+    elif [[ -r /usr/etc/nsswitch.conf ]]; then
+        read -ra words <<<"$(sed -nE 's/^hosts:[[:space:]]*//p' /usr/etc/nsswitch.conf | head -n 1)"
+        for w in "${words[@]}"; do
+            [[ $w == '['* || $w == *']' || $w =~ ^(files|dns|myhostname)$ ]] ||
+                die "hosts: in /usr/etc/nsswitch.conf asks $w, which answers outside the tunnel – copy that file to /etc/nsswitch.conf, nslanes then leaves $w out in its tunnels"
+        done
+    fi
     if command -v nft >/dev/null; then
         nft_ensure "$name" || warn "nftables rules for the proxy could not be loaded in $name – its proxy stays closed"
     fi
@@ -574,6 +583,9 @@ ovpn_run() {
             *AUTH_FAILED*|*auth-failure*)   reason="the server refused the user name or password ($conf_dir/$name.auth)" ;;
             *'Options error:'*)             reason="openvpn: ${line#*Options error: }" ;;
             *'Exiting due to fatal error'*) [[ -n $reason ]] || reason="openvpn: fatal error" ;;
+            # connected: what went wrong on the way is past (OpenVPN ≥ 2.7 reports a pushed option it refuses
+            # as an "Options error" too, and goes on)
+            *'Initialization Sequence Completed'*) reason='' ;;
         esac
     done
     rc=${PIPESTATUS[0]}

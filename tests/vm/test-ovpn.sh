@@ -1,30 +1,39 @@
 #!/bin/bash
-# nslanes VM test of OpenVPN tunnels: a local OpenVPN server (user name + password) in the VM's main network,
-# tunnels "ov" (right password) and "ovbad" (wrong one) through it. The client configuration carries lines that
-# must be left out (up, setenv, management); the server pushes routes and DNS in both forms.
+# nslanes VM test of OpenVPN tunnels (Debian, Ubuntu, Arch): a local OpenVPN server (user name + password) in the
+# VM's main network, tunnels "ov" (right password) and "ovbad" (wrong one) through it. The client configuration
+# carries lines that must be left out (up, setenv, management); the server pushes routes and DNS in both forms.
+# A second server (TCP, client certificate only, tls-auth) for tunnel "ovcert" with two remotes, the second one
+# by name.
 # shellcheck disable=SC1091    # /etc/os-release of the VM
-exec > /dev/ttyS1 2>&1
+# output through a pipe to the second serial port: programs SELinux confines may write into a pipe,
+# not onto the port itself (the denial is not even logged)
+exec > >(exec cat >/dev/ttyS1) 2>&1
 echo "=== NSLANES-TEST START $(. /etc/os-release; echo "$PRETTY_NAME") $(uname -r)"
-export SYSTEMD_PAGER="" PAGER=cat
-r() { echo "--- $*"; "$@"; echo "[rc=$?]"; }
-T() { echo "--- tester: $1"; su - tester -c "$1"; echo "[rc=$?]"; }
-export DEBIAN_FRONTEND=noninteractive
-apt-get -qq update >/dev/null && apt-get -qq install -y openvpn openssl microsocks nftables make curl python3 sudo >/dev/null 2>&1; echo "apt rc=$?"
+mkdir -p /root/src && tar xf /root/nslanes.tar -C /root/src || exit 1
+. /root/src/tests/vm/lib.sh || exit 1
+selinux_info
+pkgs openvpn openssl microsocks nftables make curl python3 sudo openssh-server
 echo "openvpn: $(openvpn --version | head -1)"
 PS4='+ '; set -x
-useradd -m -s /bin/bash tester
-mkdir -p /root/src && tar xf /root/nslanes.tar -C /root/src && cd /root/src || exit 1
+add_tester
+cd /root/src || exit 1
 r make -s install VERSION=0.0.0-vmtest
 usermod -aG nslanes tester
 
 # --- PKI and server ---
+# the test's own servers run from a copy of openvpn under a plain label: SELinux confines openvpn by the label of
+# its binary (openvpn_t), and the servers' files in /root are not for it – the policy under test is the client's
+install -m 0755 "$(command -v openvpn)" /usr/local/bin/openvpn-testserver
 mkdir -p /root/pki && cd /root/pki || exit 1
 ec() { openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$1.key" -subj "/CN=$1" "${@:2}" 2>/dev/null; }
 ec ca -x509 -days 2 -out ca.crt
 ec server -out server.csr
 openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -out server.crt \
     -extfile <(printf 'extendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyAgreement\n') 2>/dev/null
-timeout 20 openvpn --genkey secret tc.key
+ec client -out client.csr
+openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -out client.crt \
+    -extfile <(printf 'extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature,keyAgreement\n') 2>/dev/null
+timeout 20 openvpn-testserver --genkey secret tc.key
 cat >/root/ovauth.sh <<'EOF'
 #!/bin/sh
 [ "$(sed -n 1p "$1")" = user ] && [ "$(sed -n 2p "$1")" = secret ]
@@ -59,7 +68,7 @@ verb 3
 EOF
 # cloud-init (Debian 13) runs this under a Type=notify unit: with NOTIFY_SOCKET set, OpenVPN built with
 # systemd does not fork for --daemon and the script would hang here
-env -u NOTIFY_SOCKET timeout 30 openvpn --config server.conf --daemon --log /root/server.log </dev/null; echo "server rc=$?"
+env -u NOTIFY_SOCKET timeout 30 openvpn-testserver --config server.conf --daemon --log /root/server.log </dev/null; echo "server rc=$?"
 sysctl -qw net.ipv4.ip_forward=1
 nft add table ip nat; nft 'add chain ip nat post { type nat hook postrouting priority 100; }'; nft add rule ip nat post ip saddr 10.98.0.0/24 masquerade
 (cd /tmp && setsid python3 -m http.server --bind :: 8000 >/dev/null 2>&1 &)
@@ -154,7 +163,46 @@ T 'sudo -n /usr/local/libexec/nslanes-helper ovpn-up ov'
 T 'script_type=up dev=ov-ov /usr/local/libexec/nslanes-helper ovpn-up ov'
 r /usr/local/libexec/nslanes-helper ovpn-up ov
 
+echo '##### certificate only (no user name), TCP, two remotes: the first refuses, the second by name; tls-auth'
+# a second server as many own and company servers are set up; the name resolves in the main network (/etc/hosts)
+cat >/root/pki/server2.conf <<'EOF'
+port 1195
+proto tcp
+dev tunsrv2
+dev-type tun
+ca /root/pki/ca.crt
+cert /root/pki/server.crt
+key /root/pki/server.key
+dh none
+tls-auth /root/pki/tc.key 0
+remote-cert-tls client
+topology subnet
+server 10.97.0.0 255.255.255.0
+push "redirect-gateway def1"
+push "dhcp-option DNS 10.0.2.3"
+keepalive 10 60
+verb 3
+EOF
+env -u NOTIFY_SOCKET timeout 30 openvpn-testserver --config /root/pki/server2.conf --daemon --log /root/server2.log </dev/null
+echo "server2 rc=$?"
+echo '127.0.0.1 vpn.nslanes.test' >>/etc/hosts
+sleep 3
+ss -Hltn sport = :1195 | grep -q . || { echo "SERVER2 NOT LISTENING"; tail -n 30 /root/server2.log; }
+{
+    printf 'client\ndev tun\nproto tcp-client\nremote 127.0.0.1 1999\nremote vpn.nslanes.test 1195 tcp-client\n'
+    printf 'connect-retry 1\nnobind\nremote-cert-tls server\nkey-direction 1\nverb 3\n'
+    for b in ca:ca.crt cert:client.crt key:client.key tls-auth:tc.key; do
+        printf '<%s>\n' "${b%%:*}"; cat "/root/pki/${b#*:}"; printf '</%s>\n' "${b%%:*}"
+    done
+} >/etc/nslanes/tunnels/ovcert.ovpn
+chmod 600 /etc/nslanes/tunnels/ovcert.ovpn
+T 'nslanes ovcert sh -c "ip -br addr; ip route; curl -s -m 5 -o /dev/null -w \"%{http_code}\n\" http://10.97.0.1:8000/"'
+r journalctl -b --no-pager -o cat -u nslanes@ovcert -g 'TCP|refused|Peer Connection Initiated|Initialization Sequence|nslanes:'
+T 'sudo -n /usr/local/libexec/nslanes-helper stop ovcert'
+r systemctl is-active nslanes@ovcert
+
 T 'nslanes --proxy ov off'
 r systemctl --failed --no-legend
 r journalctl -b --no-pager -o cat -p warning -u 'nslanes*'
-echo "=== NSLANES-TEST END"
+denials
+end_test

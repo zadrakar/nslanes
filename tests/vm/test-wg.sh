@@ -1,19 +1,22 @@
 #!/bin/bash
-# nslanes VM test of WireGuard tunnels (Debian, Ubuntu): a local WireGuard server in the VM's main network,
-# tunnel "test" through it; proxy, -4/-6, pause, a namespace and interface of the same name, leftovers
+# nslanes VM test of WireGuard tunnels (Debian, Ubuntu, Arch): a local WireGuard server in the VM's main network,
+# tunnel "test" through it; proxy, -4/-6, pause, a namespace and interface of the same name, leftovers; tunnel
+# "wgx" with what providers' and wg-quick's configurations carry (PresharedKey, MTU, Endpoint by name, PostUp …)
 # shellcheck disable=SC1091    # /etc/os-release of the VM
-exec > /dev/ttyS1 2>&1
+# output through a pipe to the second serial port: programs SELinux confines may write into a pipe,
+# not onto the port itself (the denial is not even logged)
+exec > >(exec cat >/dev/ttyS1) 2>&1
 echo "=== NSLANES-TEST START $(. /etc/os-release; echo "$PRETTY_NAME") $(uname -r) util-linux $(setpriv --version | awk '{print $NF}')"
-export SYSTEMD_PAGER="" PAGER=cat
-r() { echo "--- $*"; "$@"; echo "[rc=$?]"; }
-export DEBIAN_FRONTEND=noninteractive
-apt-get -qq update >/dev/null && apt-get -qq install -y wireguard-tools microsocks nftables make curl python3 sudo >/dev/null 2>&1; echo "apt rc=$?"
-useradd -m -s /bin/bash tester
-mkdir -p /root/src && tar xf /root/nslanes.tar -C /root/src && cd /root/src || exit 1
+mkdir -p /root/src && tar xf /root/nslanes.tar -C /root/src || exit 1
+. /root/src/tests/vm/lib.sh || exit 1
+selinux_info
+pkgs wireguard-tools microsocks nftables make curl python3 sudo openssh-server
+add_tester
+cd /root/src || exit 1
 r make -s install VERSION=0.0.0-vmtest
 usermod -aG nslanes tester
 cd /root || exit 1
-wg genkey >s.key; wg genkey >c.key
+(umask 077; wg genkey >s.key; wg genkey >c.key)
 ip link add wgsrv type wireguard
 wg set wgsrv listen-port 51820 private-key s.key peer "$(wg pubkey <c.key)" allowed-ips 10.99.0.2/32,fd99::2/128
 ip addr add 10.99.0.1/24 dev wgsrv; ip addr add fd99::1/64 dev wgsrv; ip link set wgsrv up
@@ -32,7 +35,6 @@ EOF
 chmod 600 /etc/nslanes/tunnels/test.conf
 (cd /tmp && setsid python3 -m http.server --bind :: 8000 >/dev/null 2>&1 &)
 sleep 1
-T() { echo "--- tester: $1"; su - tester -c "$1"; echo "[rc=$?]"; }
 T 'nslanes --version'
 T 'nslanes'
 T 'nslanes test ip -br addr'
@@ -79,11 +81,52 @@ echo '##### leftover of a killed run of nslanes is cleaned up'
 systemctl stop nslanes@test; ip netns add test; touch /run/nslanes/owned/test
 T 'nslanes test true'
 r ls /run/nslanes/owned /run/nslanes/paused
+echo '##### a configuration as providers and wg-quick write it: PresharedKey, MTU, Endpoint by name, PostUp & Co.'
+# the name resolves in the main network (/etc/hosts); the hook lines must be left out, never run
+(umask 077; wg genkey >c2.key; wg genpsk >psk.key)
+wg set wgsrv peer "$(wg pubkey <c2.key)" preshared-key psk.key allowed-ips 10.99.0.3/32,fd99::3/128
+echo '127.0.0.1 vpn.nslanes.test' >>/etc/hosts
+cat >/etc/nslanes/tunnels/wgx.conf <<EOF
+[Interface]
+PrivateKey = $(cat c2.key)
+Address = 10.99.0.3/32, fd99::3/128
+DNS = 10.0.2.3
+MTU = 1380
+Table = off
+SaveConfig = true
+PreUp = touch /tmp/pwned-preup
+PostUp = touch /tmp/pwned-postup
+PreDown = touch /tmp/pwned-predown
+PostDown = touch /tmp/pwned-postdown
+
+[Peer]
+PublicKey = $(wg pubkey <s.key)
+PresharedKey = $(cat psk.key)
+Endpoint = vpn.nslanes.test:51820
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
+EOF
+chmod 600 /etc/nslanes/tunnels/wgx.conf
+T 'nslanes wgx sh -c "ip -o link show wg-wgx | grep -o \"mtu [0-9]*\"; ip route; curl -s -m 5 -o /dev/null -w \"%{http_code}\n\" http://10.99.0.1:8000/"'
+# a handshake with the second peer: the preshared key matched (with another one there is none)
+r sh -c "wg show wgsrv latest-handshakes | awk -v k=\$(wg pubkey <c2.key) '\$1 == k { print (\$2 > 0 ? \"handshake with the second peer\" : \"NO HANDSHAKE\") }'"
+T 'sudo -n /usr/local/libexec/nslanes-helper stop wgx'
+r ls /tmp/pwned-preup /tmp/pwned-postup /tmp/pwned-predown /tmp/pwned-postdown
+r journalctl -b --no-pager -o cat -u nslanes@wgx -g 'are ignored'
+
+echo '##### without systemd as the init system (MX Linux with sysvinit, Devuan …): a clear message, help still works'
+# /run/systemd hidden in a mount namespace of its own: as on a system that booted another init
+nosd() { unshare -m sh -c 'mount -t tmpfs nslanes-test /run/systemd && exec setpriv --reuid=tester --regid=tester --init-groups env HOME=/home/tester "$@"' sh "$@"; }
+r nosd nslanes test true
+r nosd nslanes
+r nosd sh -c 'nslanes --help | head -2'
+
 echo '##### Makefile refuses a helper under a user-writable directory'
 r make -s -C /root/src install VERSION=0.0.0-vmtest LIBEXECDIR=/home/tester/libexec
 r test -e /home/tester/libexec
 T 'nslanes --proxy test off'
 r systemctl --failed --no-legend
-r dpkg-query -W microsocks
-r journalctl -b --no-pager -o cat -p warning -u 'nslanes*' 
-echo "=== NSLANES-TEST END"
+r pkgver microsocks
+r journalctl -b --no-pager -o cat -p warning -u 'nslanes*'
+denials
+end_test
