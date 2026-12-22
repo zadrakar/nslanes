@@ -16,6 +16,7 @@ H=/usr/local/libexec/nslanes-helper
 pkgs dhcpcd microsocks nftables make curl sudo openssh-server
 echo "dhcpcd: $(dhcpcd --version | head -1); user: $(getent passwd dhcpcd)"
 add_tester
+add_admin
 cd /root/src || exit 1
 expect 'make install' 'installed nslanes 0.0.0-vmtest.*rc=0' -- make -s install VERSION=0.0.0-vmtest
 usermod -aG nslanes tester
@@ -101,7 +102,18 @@ r journalctl -b --no-pager -o cat -u nslanes@xy -n 12
 sleep 8
 echo '##### permanent, then dhcpcd killed alone: the unit fails, the port comes back'
 T "sudo -n $H enable xy"
-expect 'status: the lease' 'lease 10\.0\.2\.[0-9]+ on' -- systemctl show -P StatusText nslanes@xy
+expect 'status: only the state' '^works' -- systemctl show -P StatusText nslanes@xy
+echo '##### health: the cable (the port set down and up inside)'
+hstate() { sed -n 's/^state=//p' "/run/nslanes/health/$1" 2>/dev/null; }
+state_is() { [[ $(hstate "$1") == "$2" ]]; }
+expect 'DHCP: ok with a lease' 'state=ok.*detail=lease 10\.0\.2\.' -- cat /run/nslanes/health/xy
+nsenter --net=/run/netns/xy ip link set "$p2" down
+wait_for 10 state_is xy nocable; sleep 5
+expect 'DHCP: no cable, still after 5 s' 'state=nocable' -- cat /run/nslanes/health/xy
+expect_T 'the overview says it' 'xy +link +no cable' 'nslanes'
+nsenter --net=/run/netns/xy ip link set "$p2" up
+wait_for 25 state_is xy ok
+expect 'DHCP: ok again with the cable' 'state=ok' -- cat /run/nslanes/health/xy
 mp=$(systemctl show -P MainPID nslanes@xy); dh=$(pgrep -P "$mp" -x dhcpcd); echo "main=$mp dhcpcd=$dh"
 r kill -TERM "$dh"
 sleep 3
@@ -110,6 +122,17 @@ r journalctl -b --no-pager -o cat -u nslanes@xy -n 6
 expect 'dhcpcd killed: the port is back' 'DOWN.*52:54:00:12:34:57.*rc=0' -- ip -br link show dev "$p2"
 T "sudo -n $H disable xy"
 expect 'no dhcpcd left' 'rc=1' -- pgrep -a dhcpcd
+
+T "sudo -n $H enable bench"
+expect 'static: ok' 'state=ok' -- cat /run/nslanes/health/bench
+nsenter --net=/run/netns/bench ip link set "$p2" down
+wait_for 15 state_is bench nocable
+expect 'static: no cable' 'state=nocable' -- cat /run/nslanes/health/bench
+nsenter --net=/run/netns/bench ip link set "$p2" up
+wait_for 15 state_is bench ok
+expect 'static: ok again' 'state=ok' -- cat /run/nslanes/health/bench
+T "sudo -n $H disable bench"
+T "sudo -n $H stop bench"
 
 echo '##### no DHCP in the network: the start fails after 30 s, the port comes back'
 expect_T 'no DHCP: refused after 30 s' 'no lease from a DHCP server.*real.*0m(29|3[0-4]).*rc=1' 'time nslanes nodhcp true'
@@ -161,7 +184,7 @@ if systemctl -q is-active NetworkManager; then
 else
     printf '[Match]\nName=%s\n[Network]\nDHCP=yes\n' "$p2" >/etc/systemd/network/04-nslanes-shared.network
 fi
-expect 'port share' 'is shared – SHARE=yes.*xy uses the same port.*rc=0' -- "$H" port shared share
+expect 'port share' 'is shared – SHARE=yes.*xy uses the same port.*rc=0' -- adm "$H" port shared share
 expect 'SHARE=yes written' 'SHARE=yes' -- cat $t/shared.link
 if [[ -n $nm ]]; then
     r cat /etc/NetworkManager/conf.d/90-nslanes.conf
@@ -183,7 +206,7 @@ T "sudo -n $H stop shared"
 waitaddr "$p2"
 expect 'shared: the main network has it again' '10\.0\.2\.[0-9]+/24' -- ip -br address show dev "$p2"    # the main network has it again
 [[ -z $nm ]] || r nmcli -t -f DEVICE,STATE,CONNECTION device
-expect 'port keep' 'for nslanes only – SHARE=no.*rc=0' -- "$H" port shared keep
+expect 'port keep' 'for nslanes only – SHARE=no.*rc=0' -- adm "$H" port shared keep
 expect 'SHARE=no written' 'SHARE=no' -- cat $t/shared.link
 if [[ -n $nm ]]; then
     r cat /etc/NetworkManager/conf.d/90-nslanes.conf
@@ -192,7 +215,7 @@ if [[ -n $nm ]]; then
     T 'nslanes xy true'             # only for nslanes again
     sleep 3                         # until the watcher has taken xy down
     echo '[main]' >>/etc/NetworkManager/conf.d/90-nslanes.conf
-    expect 'a file with more in it is refused' 'more than the list of ports.*rc=125' -- "$H" port shared share    # more than nslanes' list in its file: refused, nothing changed
+    expect 'a file with more in it is refused' 'more than the list of ports.*rc=125' -- adm "$H" port shared share    # more than nslanes' list in its file: refused, nothing changed
     r cat $t/shared.link
     nmcli connection delete nslanes-shared >/dev/null
     rm /etc/NetworkManager/conf.d/50-nslanes-test.conf

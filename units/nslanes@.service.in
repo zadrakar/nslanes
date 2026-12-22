@@ -7,11 +7,11 @@ Wants=network-online.target nss-lookup.target
 After=network-online.target nss-lookup.target
 
 [Service]
-# WireGuard: the helper configures the tunnel and reports ready itself (exec systemd-notify), then the unit
-# stays active (exited) until it is stopped. OpenVPN: the helper stays the main process with openvpn as its
-# child for the life of the tunnel; openvpn's up script (the helper again) reports ready once the tunnel is
-# configured, hence NotifyAccess=all. When openvpn ends, the helper fails the unit. ExecStopPost also cleans up
-# after a failed start.
+# The helper configures the tunnel, reports ready and stays the main process for the life of the tunnel: it watches a
+# WireGuard tunnel or a network port (systemctl status shows how it does), or runs openvpn or dhcpcd as its child.
+# openvpn's up script (the helper again) reports ready once the tunnel is configured, hence NotifyAccess=all. When
+# openvpn or dhcpcd ends, the helper fails the unit; a watcher that ends by itself leaves the tunnel up (active,
+# exited), but never kill it: death by a signal fails the unit too. ExecStopPost also cleans up after a failed start.
 Type=notify
 NotifyAccess=all
 RemainAfterExit=yes

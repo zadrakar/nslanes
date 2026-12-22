@@ -114,6 +114,42 @@ T 'sudo -n /usr/local/libexec/nslanes-helper stop wgx'
 expect 'PostUp & Co. never run' '!(^|[[:space:]])/tmp/pwned' -- ls /tmp/pwned-preup /tmp/pwned-postup /tmp/pwned-predown /tmp/pwned-postdown
 expect 'PostUp & Co. are reported' 'are ignored' -- journalctl -b --no-pager -o cat -u nslanes@wgx -g 'are ignored'
 
+echo '##### nscd: its socket is not visible in a tunnel, lookups there do not go through it'
+# a package of its own that not every distribution has; elsewhere a stand-in listens on its socket
+nscd=
+install_pkgs nscd && command -v nscd >/dev/null && nscd=1
+systemctl stop nscd nscd.socket 2>/dev/null
+start_nscd() {
+    if [[ -n $nscd ]]; then systemctl start nscd
+    else
+        mkdir -p /run/nscd
+        setsid python3 -c 'import socket,time; s=socket.socket(socket.AF_UNIX); s.bind("/run/nscd/socket"); s.listen(); time.sleep(900)' >/dev/null 2>&1 </dev/null &
+    fi
+    sleep 1
+}
+T 'nslanes test true'
+T 'setsid nslanes test sh -c "sleep 8; ls -A /run/nscd; echo listed" >/tmp/nscd-later.log 2>&1 </dev/null & sleep 3'
+start_nscd
+echo "nscd: ${nscd:-a stand-in}"
+expect 'the socket is there' 'rc=0' -- test -S /run/nscd/socket
+# shellcheck disable=SC2016    # expanded in the tunnel
+expect_T 'not in the tunnel' '^empty' 'nslanes test sh -c "test -z \"\$(ls -A /run/nscd)\" && echo empty"'
+# shellcheck disable=SC2016
+expect_family 'not with -4 either' '^empty.*nameserver' 'nslanes -4 test sh -c "test -z \"\$(ls -A /run/nscd)\" && echo empty; cat /etc/resolv.conf"'
+if [[ -n $nscd ]]; then
+    lookups() { nscd -g | awk '/^hosts cache:/ { h = 1 } /^[a-z]+ cache:/ && !/^hosts/ { h = 0 } h && /cache (hits|misses) on/ { n += $1 } END { print n + 0 }'; }
+    # names nobody has asked for yet: glibc reads what nscd has in its cache without asking it
+    n0=$(lookups)
+    T 'nslanes test getent ahosts inside.nslanes.test; nslanes test getent ahosts deb.debian.org'
+    n1=$(lookups); getent ahosts outside.nslanes.test >/dev/null; n2=$(lookups)
+    check "nscd was not asked from the tunnel (lookups $n0 → $n1, then one outside → $n2)" test "$n0" = "$n1" -a "$n2" -gt "$n1"
+fi
+sleep 6
+expect 'an nscd started later is not visible to a running program' '^listed' -- cat /tmp/nscd-later.log
+T 'curl -s -m 10 -o /dev/null -x socks5h://127.0.0.1:1081 http://10.99.0.1:8000/'
+expect 'not for the proxy' '^empty' -- sh -c 'p=$(pgrep -x microsocks | head -1); test -n "$p" && test -z "$(ls -A /proc/$p/root/run/nscd)" && echo empty'
+systemctl stop nscd nscd.socket 2>/dev/null
+
 echo '##### a new version installed while programs and the watcher run: they end as if nothing had happened'
 # bash reads a script as it goes. The new version has a block where the old one ends: whoever read on there would
 # run its lines; a new start skips them.

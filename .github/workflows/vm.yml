@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: MIT
+# The VM tests (tests/vm). A push or pull request: Debian and Fedora; every week (distributions change without a commit
+# of ours) and by hand: all six systems. Not on tags: release.yml would have published the page before this ends –
+# README, Releasing: gh workflow run vm.yml --ref main on the release commit first.
+# GitHub switches the schedule off after 60 days without activity in the repository: gh workflow enable vm.yml
+name: vm
+on:
+  push:
+    branches: [main]
+    paths: [nslanes, nslanes-helper, 'units/**', Makefile, '*.in', 'tests/vm/**', .github/workflows/vm.yml]
+  pull_request:
+    paths: [nslanes, nslanes-helper, 'units/**', Makefile, '*.in', 'tests/vm/**', .github/workflows/vm.yml]
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      systems:
+        description: 'Systems, separated by spaces (tests/vm/images.sh --list)'
+        default: all
+permissions:
+  contents: read
+concurrency:
+  group: vm-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  systems:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        env:
+          EVENT: ${{ github.event_name }}
+          SYSTEMS: ${{ inputs.systems }}
+        run: |
+          case $EVENT in
+              push|pull_request) list='debian-13 fedora-45' ;;
+              schedule)          list=all ;;
+              *)                 list=$SYSTEMS ;;
+          esac
+          [ "$list" != all ] || list=$(tests/vm/images.sh --list)
+          # one by one: only names that exist
+          for s in $list; do tests/vm/images.sh --list | grep -xF -- "$s"; done |
+              jq -Rsc 'split("\n") | map(select(. != ""))' | sed 's/^/list=/' >>"$GITHUB_OUTPUT"
+  vm:
+    needs: systems
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [wg, ovpn, link, health, menu]
+        system: ${{ fromJSON(needs.systems.outputs.list) }}
+    name: ${{ matrix.test }} ${{ matrix.system }}
+    env:
+      NSLANES_VM_IMAGES: /tmp/nslanes-vm/images
+      NSLANES_VM_DIR: /tmp/nslanes-vm/out
+      NSLANES_VM_JOBS: 1
+    steps:
+      - uses: actions/checkout@v4
+      - name: KVM for the runner's user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sleep 1; ls -l /dev/kvm; test -w /dev/kvm
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso python3
+      - id: week
+        run: date +week=%G-%V >>"$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.NSLANES_VM_IMAGES }}
+          key: image-${{ matrix.system }}-${{ steps.week.outputs.week }}
+      - name: test
+        env:
+          TEST: ${{ matrix.test }}
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          image=$(tests/vm/images.sh "$SYSTEM")
+          tests/vm/run.sh "$TEST" "$image" | tee "$RUNNER_TEMP/result"
+          exit "${PIPESTATUS[0]}"
+      - name: summary
+        if: always()
+        run: '[ ! -f "$RUNNER_TEMP/result" ] || sed "s/^/    /" "$RUNNER_TEMP/result" >>"$GITHUB_STEP_SUMMARY"'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.test }}-${{ matrix.system }}
+          path: ${{ env.NSLANES_VM_DIR }}
+          if-no-files-found: ignore

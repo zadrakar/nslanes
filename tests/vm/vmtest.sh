@@ -1,7 +1,7 @@
 #!/bin/bash
 # vmtest.sh NAME IMAGE TEST – boot a throwaway overlay of the cloud image IMAGE with a cloud-init seed that installs
 # the current working tree of this repository (uncommitted changes too) and runs TEST (test-wg.sh, test-ovpn.sh,
-# test-link.sh); what it prints goes to $NSLANES_VM_DIR/NAME.log. The overlay and seed live in $TMPDIR.
+# test-link.sh, …); what it prints goes to $NSLANES_VM_DIR/NAME.log. The overlay and seed live in $TMPDIR.
 # Exit status: 0 every check passed, 1 some failed, 2 the test did not finish.
 # VMTEST_QEMU_EXTRA: more qemu options, e.g. further network cards (run.sh link adds them); @NAME@ in it becomes
 # NAME (files per VM).

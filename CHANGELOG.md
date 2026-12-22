@@ -6,6 +6,38 @@ something from you or behaves differently.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- Tunnels that run during the upgrade show *up* without health data until they are restarted.
+- The main process of `nslanes@TUNNEL.service` now stays for the life of the tunnel, for WireGuard too. Stop a tunnel,
+  do not kill that process: the unit would fail and the tunnel go down.
+- Column STATE of the overview has new words (*no reply*, *offline*, *starting*, *reconnect*, *no lease*, *no cable*)
+  for scripts that read it.
+- `EXCLUSIVE` with a prefix that contains another one (`proton proton-nl`) is refused: a tunnel belongs to one group.
+
+### Added
+
+- Tunnel health: the menu and the overview (and, in one word, `systemctl status`) tell when a running tunnel has a
+  problem – the server does not answer, no network, no lease, no cable.
+- WireGuard: when the server does not answer, a name in `Endpoint` is resolved again and the next address tried.
+
+### Changed
+
+- The menu fits the width of the terminal and uses only ASCII outside a UTF-8 locale.
+- OpenVPN: `verb 0` counts as 1 and `mute` is off, so that the log says what happens.
+
+### Fixed
+
+- A tunnel that starts slowly (an OpenVPN server that does not answer, up to 90 s) held up every other tunnel.
+- `nslanes TUNNEL -6 PROGRAM` says that the option goes before the tunnel.
+- A tunnel switched to permanent just as the watcher was taking it down for being idle stayed down.
+- `-4`/`-6` could be refused when two programs asked for the first self-test after boot at the same time.
+- Names of programs could send control characters to the terminal through the overview.
+
+### Security
+
+- Name lookups in a tunnel no longer leave through nscd (`/run/nscd/socket`) when the machine runs one.
+
 ## [0.3.0] – 2026-12-22
 
 ### Upgrade notes

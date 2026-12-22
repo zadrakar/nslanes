@@ -84,6 +84,25 @@ add_tester() {
     ! command -v restorecon >/dev/null || restorecon -R /home/tester/.ssh
 }
 
+# add_admin – "boss", an administrator (sudo without a password: there is no terminal) outside the group nslanes;
+# B COMMAND – as boss over ssh, in ~/dl when it is there; adm COMMAND… – as root through boss' sudo: in the context
+# SELinux gives an administrator, not in the test service's
+add_admin() {
+    useradd -m -s /bin/bash boss
+    echo 'boss ALL=(ALL:ALL) NOPASSWD: ALL' >/etc/sudoers.d/60-boss
+    chmod 440 /etc/sudoers.d/60-boss
+    install -d -m 700 -o boss -g boss /home/boss/.ssh
+    install -m 600 -o boss -g boss /root/.ssh/nslanes-vmtest.pub /home/boss/.ssh/authorized_keys
+    ! command -v restorecon >/dev/null || restorecon -R /home/boss/.ssh
+}
+as_boss() {
+    ssh -q -i /root/.ssh/nslanes-vmtest -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR boss@127.0.0.1 "bash -lc $(printf '%q' "$1")"
+}
+B() { echo "--- boss: $1"; as_boss "[ ! -d ~/dl ] || cd ~/dl; $1"; echo "[rc=$?]"; }
+expect_B() { _expect FAIL "$1" "$2" -- B "$3"; }
+adm() { as_boss "sudo env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin $(printf '%q ' "$@")"; }
+
 # microsocks where the distribution has no package (Fedora, openSUSE): the release, checked, built in the VM
 microsocks_version=1.0.5
 microsocks_sha256=939d1851a18a4c03f3cc5c92ff7a50eaf045da7814764b4cb9e26921db15abc8
@@ -142,6 +161,53 @@ pkgver() {
     elif [[ -x /usr/local/bin/$1 ]]; then echo "$1 $microsocks_version (built from source)"
     else rpm -q "$1"; fi 2>&1
 }
+
+# --- servers ---
+# wg_server NAME PORT NET – a WireGuard server NAME in the main network, NET.1 (its key in /root/NAME.key)
+wg_server() {
+    (umask 077; wg genkey >"/root/$1.key")
+    ip link add "$1" type wireguard
+    wg set "$1" listen-port "$2" private-key "/root/$1.key"
+    ip address add "$3.1/24" dev "$1"
+    ip link set "$1" up
+}
+# wg_tunnel TUNNEL SERVER ENDPOINT ADDRESS [ALLOWED [PEER-LINE…]] – a tunnel to it; the lines go into its [Peer]
+wg_tunnel() {
+    local t=$1 srv=$2 ep=$3 addr=$4 allowed=${5:-0.0.0.0/0} key
+    shift $(( $# < 5 ? $# : 5 ))
+    key=$(wg genkey)
+    wg set "$srv" peer "$(wg pubkey <<<"$key")" allowed-ips "$addr/32"
+    {
+        printf '[Interface]\nPrivateKey = %s\nAddress = %s/32\nDNS = 10.0.2.3\n' "$key" "$addr"
+        printf '[Peer]\nPublicKey = %s\nEndpoint = %s\nAllowedIPs = %s\n' "$(wg pubkey <"/root/$srv.key")" "$ep" "$allowed"
+        (( ! $# )) || printf '%s\n' "$@"
+    } >"/etc/nslanes/tunnels/$t.conf"
+    chmod 600 "/etc/nslanes/tunnels/$t.conf"
+}
+# ovpn_pki – /root/pki with a CA, a server's and a client's certificate and a tls-crypt/tls-auth key, and
+# /usr/local/bin/openvpn-testserver: the test's own servers run from a copy of openvpn under a plain label, because
+# SELinux confines openvpn by the label of its binary (openvpn_t), and the servers' files in /root are not for it – the
+# policy under test is the client's
+ovpn_pki() {
+    install -m 0755 "$(command -v openvpn)" /usr/local/bin/openvpn-testserver
+    mkdir -p /root/pki
+    (
+        cd /root/pki || exit 1
+        ec() { openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$1.key" -subj "/CN=$1" "${@:2}" 2>/dev/null; }
+        sign() {    # sign NAME USE
+            ec "$1" -out "$1.csr"
+            openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -out "$1.crt" \
+                -extfile <(printf 'extendedKeyUsage=%s\nkeyUsage=digitalSignature,keyAgreement\n' "$2") 2>/dev/null
+        }
+        ec ca -x509 -days 2 -out ca.crt
+        sign server serverAuth
+        sign client clientAuth
+        timeout 20 openvpn-testserver --genkey secret tc.key
+    )
+}
+# ovpn_daemon CONFIG LOG – cloud-init (Debian 13) runs the tests under a Type=notify unit: with NOTIFY_SOCKET set,
+# OpenVPN built with systemd does not fork for --daemon and the script would hang here
+ovpn_daemon() { env -u NOTIFY_SOCKET timeout 30 openvpn-testserver --config "$1" --daemon --log "$2" </dev/null; }
 
 # SELinux: the test's own context, and the label of /sys underneath the mounted sysfs, where ip netns exec mounts
 # the namespace's sysfs. Cloud images have a wrong one there (built without it, or relabelled while /sys was

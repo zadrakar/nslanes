@@ -8,7 +8,9 @@
 #                               tunnel, Enter or → offers what can be done with it: start or stop it, end the
 #                               programs in it, make it permanent or on demand, switch its proxy on or off, open
 #                               a shell or Firefox in it, share its network port or keep it (--port); ← or Esc
-#                               goes back. VPN tunnels first, then network ports, each in its own colour.
+#                               goes back. VPN tunnels first, then network ports, each in its own colour. STATE
+#                               tells when a running tunnel has a problem: no reply (the server does not answer),
+#                               offline (this machine has no network), reconnect, no lease, no cable.
 #                               Without a terminal: the overview only.
 #   nslanes TUNNEL              a shell in the tunnel (whatever you start from it goes through the tunnel)
 #   nslanes TUNNEL COMMAND...   a command in the tunnel, arguments passed unchanged
@@ -86,7 +88,7 @@ if [[ ${1:-} == --inside ]]; then
 fi
 
 die() {
-    echo "nslanes: $*" >&2
+    echo "nslanes: ${*//[[:cntrl:]]/?}" >&2    # names of files and what is in them
     # started without a terminal (a menu, a panel): show the error as a notification
     [[ -t 2 ]] || notify-send -a nslanes -i dialog-error nslanes "$*" 2>/dev/null || true
     exit 1
@@ -119,6 +121,10 @@ check_helper() {
 }
 h() { check_helper; sudo -n "$helper" "$@"; }
 
+# printable TEXT – text nslanes did not write itself (names of programs, what a server or a web page said) without
+# control characters: they could move the cursor or worse
+printable() { printf '%s' "${1//[![:print:]]/?}"; }
+
 # --- state of the tunnels ------------------------------------------------------------------------------------
 # The helper lists "NAME TYPE" (wg, ovpn, link; conflict = several files, refused), "NAME link share" for a shared
 # network port; an older one only the names
@@ -141,7 +147,55 @@ load_tunnels() {
 is_up() { systemctl -q is-active "nslanes@$1"; }
 # failed: the last start failed, or the tunnel ended on its own (OpenVPN exited); start tries again
 is_failed() { systemctl -q is-failed "nslanes@$1"; }
-state_of() { if is_up "$1"; then echo up; elif is_failed "$1"; then echo failed; else echo down; fi; }
+# health_of TUNNEL – how a running tunnel does, from the file its unit's main process keeps (KEY=value, read, never
+# sourced): sets health (ok, starting, stale, offline, connecting, nolease, nocable, or unknown), health_detail and
+# health_endpoint. A file nobody has touched for 90 s says nothing any more.
+health='' health_detail='' health_endpoint=''
+health_of() {
+    local f=/run/nslanes/health/$1 key value hs='' mtime age
+    health=unknown health_detail='' health_endpoint=''
+    if ! mtime=$(stat -c %Y -- "$f" 2>/dev/null); then
+        health_detail=$(plain 'no health data – started by an older nslanes, restart the tunnel')
+        return 0
+    fi
+    if (( EPOCHSECONDS - mtime > 90 )); then
+        health_detail=$(plain 'no health data – nothing watches the tunnel any more, restart it')
+        return 0
+    fi
+    while IFS='=' read -r key value; do
+        value=$(printable "$(plain "$value")")
+        case $key in
+            state)     health=$value ;;
+            detail)    health_detail=$value ;;
+            endpoint)  health_endpoint=$value ;;
+            handshake) hs=$value ;;
+        esac
+    done 2>/dev/null <"$f" || true    # gone since: the tunnel went down
+    # the file is written every 30 s: the age as it is now
+    if [[ $health == ok && $hs =~ ^[0-9]+$ && $health_detail =~ ^(.*)handshake\ .*\ ago$ ]]; then
+        age=$(( EPOCHSECONDS - hs ))
+        if (( age < 120 )); then age="$age s"; else age="$(( age / 60 )) min"; fi
+        health_detail="${BASH_REMATCH[1]}handshake $age ago"
+    fi
+}
+# word_of TUNNEL – its state for people: sets word and word_colour (up, or what is wrong with a running tunnel)
+word='' word_colour=''
+word_of() {
+    if is_up "$1"; then
+        health_of "$1"
+        word_colour=$Y
+        case $health in
+            starting)   word=starting ;;
+            stale)      word='no reply' ;;
+            offline)    word=offline ;;
+            connecting) word=reconnect ;;
+            nolease)    word='no lease' ;;
+            nocable)    word='no cable' ;;
+            *)          word=up word_colour=$G ;;
+        esac
+    elif is_failed "$1"; then word=failed word_colour=$R
+    else word=down word_colour=$DIM; fi
+}
 is_permanent() { systemctl -q is-enabled "nslanes@$1" 2>/dev/null; }
 pids_in() { ip netns pids "$1" 2>/dev/null || true; }
 
@@ -170,9 +224,21 @@ proxy_state() {
     fi
     echo "$port $st"
 }
-# "—" for "none"; outside a UTF-8 locale (ssh without LANG) column(1) would print it as \xe2\x80\x94
-none=—
-[[ $(locale charmap 2>/dev/null) == UTF-8 ]] || none=-
+# Outside a UTF-8 locale (ssh without LANG) only ASCII: the terminal may not know the rest, and column(1) would print
+# "—" (none) as \xe2\x80\x94
+none=— sign_ok=✔ sign_bad=✖ sign_sel=❯ dots=… box=(╭ ╮ ╰ ╯ │ ─) utf8=1
+if [[ $(locale charmap 2>/dev/null) != UTF-8 ]]; then
+    none=- sign_ok=+ sign_bad=x sign_sel='>' dots=... box=(+ + + + '|' -) utf8=
+fi
+# plain TEXT – nslanes' own text in the characters the terminal knows
+plain() {
+    local s=$1
+    if [[ -z $utf8 ]]; then
+        s=${s//–/-} s=${s//—/-} s=${s//·/-} s=${s//…/...} s=${s//↑↓/up/down} s=${s//→/right} s=${s//←/left}
+        s=${s//[![:print:]]/?}
+    fi
+    printf '%s' "$s"
+}
 proxy_text() {    # for the overview: none, :1081, :1081 active, :1081 paused
     local port st
     read -r port st <<<"$(proxy_state "$1")"
@@ -195,18 +261,18 @@ programs_in() {
         [[ $comm == @(microsocks|systemd-socket-) ]] && continue    # the proxy (comm has at most 15 characters)
         [[ -n ${in_ns[$ppid]:-} ]] || names+=("$comm")
     done
-    echo "${names[*]}"
+    printable "${names[*]}"    # a program chooses its name itself
 }
 
 overview() {
-    local t state mode
+    local t mode
     load_tunnels
     {
         printf 'TUNNEL\tTYPE\tSTATE\tMODE\tPROXY\tPROGRAMS\n'
         for t in "${tunnels[@]}"; do
-            state=$(state_of "$t")
+            word_of "$t"
             if is_permanent "$t"; then mode=permanent; else mode="on demand"; fi
-            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "${types[$t]}" "$state" "$mode" "$(proxy_text "$t")" "$(programs_in "$t")"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "${types[$t]}" "$word" "$mode" "$(proxy_text "$t")" "$(programs_in "$t")"
         done
     } | column -t -s $'\t'
 }
@@ -220,8 +286,32 @@ paint() {                             # paint COLOUR [bold] TEXT
     printf '\e[%s38;5;%sm%s\e[0m' "$b" "$c" "$2"
 }
 pad() { printf '%s%*s' "$1" $(( $2 > ${#1} ? $2 - ${#1} : 0 )) ''; }    # by characters (printf counts bytes: —)
-ok() { msgs+=("$(paint $G "✔ $*")"); }
-fail() { msgs+=("$(paint $R "✖ $*")"); }
+# cut WIDTH TEXT – at most WIDTH characters, the last ones "…" when something is missing
+cut_to() { if (( ${#2} <= $1 )); then printf '%s' "$2"; else printf '%s%s' "${2:0:$(( $1 > ${#dots} ? $1 - ${#dots} : 0 ))}" "$dots"; fi; }
+# fold WIDTH TEXT – lines=(…) of at most WIDTH characters, broken at spaces where possible
+lines=()
+fold_to() {
+    local w=$1 rest=$2 i
+    lines=()
+    while (( ${#rest} > w )); do
+        for (( i = w; i > w / 2; i-- )); do [[ ${rest:i:1} != ' ' ]] || break; done
+        (( i > w / 2 )) || i=$w
+        lines+=("${rest:0:i}")
+        rest=${rest:i}
+        rest=${rest# }
+    done
+    lines+=("$rest")
+}
+# The width of the terminal: every line must fit, a wrapped one would shift the redraw (home, then line by line)
+cols=80
+term_width() {
+    local w
+    read -r _ w < <(stty size 2>/dev/null) || w=
+    [[ $w =~ ^[1-9][0-9]*$ ]] && cols=$w || cols=80
+}
+# messages: "COLOUR TEXT", folded when drawn
+ok() { msgs+=("$G $(plain "$sign_ok $*")"); }
+fail() { msgs+=("$R $(plain "$sign_bad $*")"); }
 
 # key with a timeout: up, down, left, right, enter, esc, a character, or nothing (timeout). An arrow is
 # Esc [ A (or Esc O A); over ssh or mosh its bytes may arrive apart, so wait a bit for the rest.
@@ -272,88 +362,111 @@ end_programs() {
 
 screen() { printf '\e[H%s\e[J' "$1"; }    # redraw without flicker: home, content (lines end with \e[K), clear rest
 
+# add_folded COLOUR TEXT – to out, as many lines as it takes
+add_folded() {
+    local l
+    fold_to $(( cols - 1 )) "$2"
+    for l in "${lines[@]}"; do out+="$(paint "$1" "$l")"$'\e[K\n'; done
+}
+
 draw_main() {
-    local i t s p m c out title=' Tunnels ' bar
-    bar=$(printf '─%.0s' $(seq $(( ${#title} + 2 ))))
-    out="$(paint $ACC "╭$bar╮")"$'\e[K\n'"$(paint $ACC bold "│ $title │")   $(paint $DIM 'refreshed every 2 s')"$'\e[K\n'
-    out+="$(paint $ACC "╰$bar╯")"$'\e[K\n'
-    out+="$(paint $DIM "     $(pad TUNNEL 12) $(pad TYPE 4) $(pad STATE 6) $(pad MODE 11) $(pad PROXY 14) PROGRAMS")"$'\e[K\n'
+    local i t s p m c out title=' Tunnels ' bar tw=4 left
+    bar=$(printf -- "${box[5]}%.0s" $(seq $(( ${#title} + 2 ))))
+    for t in "${tunnels[@]}"; do [[ ${types[$t]} != conflict ]] || tw=8; done
+    left=$(( cols - 57 - tw ))    # what the other columns leave for the programs
+    (( left > 0 )) || left=0
+    out="$(paint $ACC "${box[0]}$bar${box[1]}")"$'\e[K\n'"$(paint $ACC bold "${box[4]} $title ${box[4]}")   $(paint $DIM 'refreshed every 2 s')"$'\e[K\n'
+    out+="$(paint $ACC "${box[2]}$bar${box[3]}")"$'\e[K\n'
+    out+="$(paint $DIM "     $(pad TUNNEL 12) $(pad TYPE "$tw") $(pad STATE 9) $(pad MODE 11) $(pad PROXY 14) $(cut_to "$left" PROGRAMS)")"$'\e[K\n'
     for i in "${!tunnels[@]}"; do
         t=${tunnels[i]}
-        if (( i == sel )); then s="$(paint $ACC bold '❯')"; else s=' '; fi
+        if (( i == sel )); then s="$(paint $ACC bold "$sign_sel")"; else s=' '; fi
         if [[ ${types[$t]} == link ]]; then c=$PORT; else c=$VPN; fi
-        s+=" $(( i + 1 ))  $(paint $c "$(pad "$t" 12) $(pad "${types[$t]}" 4)") "
-        case $(state_of "$t") in
-            up)     s+="$(paint $G "$(pad up 6)")" ;;
-            failed) s+="$(paint $R "$(pad failed 6)")" ;;
-            *)      s+="$(paint $DIM "$(pad down 6)")" ;;
-        esac
+        s+=" $(pad $(( i + 1 )) 3)$(paint $c "$(pad "$t" 12) $(pad "${types[$t]}" "$tw")") "
+        word_of "$t"
+        s+="$(paint "$word_colour" "$(pad "$word" 9)")"
         if is_permanent "$t"; then s+=" $(pad permanent 11)"; else s+=" $(pad 'on demand' 11)"; fi
         p=$(proxy_text "$t")
         if [[ $p == "$none" ]]; then s+=" $(paint $DIM "$(pad "$p" 14)")"
         elif [[ $p == *' '@(paused|failed|closing) ]]; then s+=" $(paint $Y "$(pad "$p" 14)")"
         else s+=" $(paint $G "$(pad "$p" 14)")"; fi
         p=$(programs_in "$t")
-        s+=" ${p:-$(paint $DIM "$none")}"
+        if [[ -n $p ]]; then s+=" $(cut_to "$left" "$p")"; else s+=" $(paint $DIM "$(cut_to "$left" "$none")")"; fi
         out+="$s"$'\e[K\n'
     done
     if (( ${#msgs[@]} )); then
         out+=$'\e[K\n'
-        for m in "${msgs[@]}"; do out+="$m"$'\e[K\n'; done
+        for m in "${msgs[@]}"; do add_folded "${m%% *}" "${m#* }"; done
     fi
-    out+=$'\e[K\n'"$(paint $DIM '↑↓ select · → or Enter actions · r refresh · q quit')"$'\e[K\n'
+    out+=$'\e[K\n'"$(paint $DIM "$(cut_to $(( cols - 1 )) "$(plain '↑↓ select · → or Enter actions · r refresh · q quit')")")"$'\e[K\n'
     screen "$out"
 }
 
-# tunnel_menu TUNNEL – the actions that make sense for it now; result in msgs
+# tunnel_menu_items TUNNEL – its state and the actions that make sense for it now; sets the variables of tunnel_menu
+tunnel_menu_items() {
+    local t=$1
+    up='' perm='' items=() descs=()
+    is_up "$t" && up=1
+    is_permanent "$t" && perm=1
+    progs=$(programs_in "$t")
+    read -r port pst <<<"$(proxy_state "$t")"
+    if [[ $port == off ]]; then proxy=off; else proxy="socks5://127.0.0.1:$port ($pst)"; fi
+    if [[ -n $up ]]; then
+        items+=(stop);         descs+=("take it down – programs in it lose the network$([[ $port == off ]] || echo ', proxy pauses')")
+        if [[ -n $progs ]]; then
+            items+=(stop+end); descs+=("end the programs in it, then take the tunnel down")
+            items+=(end);      descs+=("end the programs in it$([[ -n $perm ]] && echo ', the tunnel stays up' || echo ' – the tunnel then goes down by itself')")
+        fi
+    else
+        items+=(start);        descs+=("bring it up$([[ -n $perm ]] || echo ' – down again once nothing runs in it')$([[ $pst != @(paused|failed) ]] || echo ', proxy too')")
+    fi
+    if [[ -n $perm ]]; then
+        items+=(on-demand);    descs+=("down once nothing runs in it, not started at boot")
+    else
+        items+=(permanent);    descs+=("permanent: up now and after every boot")
+    fi
+    if [[ $port == off ]]; then
+        items+=(proxy-on);     descs+=("SOCKS5 proxy on 127.0.0.1, for programs outside the tunnel")
+    else
+        items+=(proxy-off);    descs+=("switch the proxy off – port $port stays for the next time")
+    fi
+    if [[ ${types[$t]} == link && -n ${shared[$t]:-} ]]; then
+        items+=('keep port');  descs+=("only for nslanes, not for NetworkManager (sudo password)")
+    elif [[ ${types[$t]} == link ]]; then
+        items+=('share port'); descs+=("NetworkManager uses it while no tunnel does (sudo password)")
+    fi
+    items+=(shell firefox)
+    descs+=("a shell in the tunnel – exit it to come back here" "Firefox with the profile $ff_profile, in the background")
+}
+
+# draw_tunnel TUNNEL – the screen of tunnel_menu
+draw_tunnel() {
+    local t=$1 out i s portinfo
+    if [[ ${types[$t]} != link ]]; then portinfo=
+    elif [[ -n ${shared[$t]:-} ]]; then portinfo=' · port shared with the main network'
+    else portinfo=' · port only for nslanes'; fi
+    word_of "$t"
+    out=" $(paint $ACC bold "$t")"$'\e[K\n'
+    add_folded $DIM "$(plain " ${types[$t]} · $word · $([[ -n $perm ]] && echo permanent || echo 'on demand') · programs: ${progs:-none} · proxy: $proxy$portinfo")"
+    if [[ -n $up && -n $health_detail ]]; then
+        add_folded "$([[ $word == up ]] && echo $DIM || echo $Y)" "$(plain " health: $health_detail${health_endpoint:+ · endpoint $health_endpoint}")"
+    fi
+    out+=$'\e[K\n'
+    for i in "${!items[@]}"; do
+        if (( i == sel )); then s="$(paint $ACC bold "$sign_sel")"; else s=' '; fi
+        out+="$s $(pad $(( i + 1 )) 3)$(pad "${items[i]}" 10) $(cut_to $(( cols > 17 ? cols - 17 : 0 )) "$(plain "${descs[i]}")")"$'\e[K\n'
+    done
+    out+=$'\e[K\n'"$(paint $DIM "$(cut_to $(( cols - 1 )) "$(plain '↑↓ select · Enter or number chooses · ← / Esc / q back')")")"$'\e[K\n'
+    screen "$out"
+}
+
+# tunnel_menu TUNNEL – choose and run an action; result in msgs
 tunnel_menu() {
-    local t=$1 sel=0 key up perm progs out i s items descs proxy port pst portinfo mode
+    local t=$1 sel=0 key up perm progs out i items descs proxy port pst mode
     while :; do
-        up='' perm='' items=() descs=()
-        is_up "$t" && up=1
-        is_permanent "$t" && perm=1
-        progs=$(programs_in "$t")
-        read -r port pst <<<"$(proxy_state "$t")"
-        if [[ $port == off ]]; then proxy=off; else proxy="socks5://127.0.0.1:$port ($pst)"; fi
-        if [[ -n $up ]]; then
-            items+=(stop);         descs+=("take the tunnel down now – programs in it lose the network$([[ $port == off ]] || echo ', the proxy pauses until start')")
-            if [[ -n $progs ]]; then
-                items+=(stop+end); descs+=("end the programs in it, then take the tunnel down")
-                items+=(end);      descs+=("end the programs in it$([[ -n $perm ]] && echo ', the tunnel stays up' || echo ' – the tunnel then goes down by itself')")
-            fi
-        else
-            items+=(start);        descs+=("bring it up$([[ -n $perm ]] || echo ' – it goes down again once nothing runs in it')$([[ $pst != @(paused|failed) ]] || echo ', the proxy works again')")
-        fi
-        if [[ -n $perm ]]; then
-            items+=(on-demand);    descs+=("stop being permanent: down once nothing runs in it, not started at boot")
-        else
-            items+=(permanent);    descs+=("permanent: up now and after every boot")
-        fi
-        if [[ $port == off ]]; then
-            items+=(proxy-on);     descs+=("SOCKS5 proxy on 127.0.0.1 for programs outside the tunnel, also after reboot")
-        else
-            items+=(proxy-off);    descs+=("switch the proxy off – port $port stays reserved for the next time")
-        fi
-        if [[ ${types[$t]} == link && -n ${shared[$t]:-} ]]; then
-            items+=('keep port');  descs+=("only for nslanes: NetworkManager leaves the port alone – your sudo password (nslanes --port $t keep)")
-        elif [[ ${types[$t]} == link ]]; then
-            items+=('share port'); descs+=("NetworkManager uses the port while no tunnel has it, $t takes it at start – your sudo password (nslanes --port $t share)")
-        fi
-        items+=(shell firefox)
-        descs+=("a shell in the tunnel – exit it to come back here" "Firefox with the profile $ff_profile, in the background")
+        tunnel_menu_items "$t"
         (( sel < ${#items[@]} )) || sel=$(( ${#items[@]} - 1 ))
-
-        if [[ ${types[$t]} != link ]]; then portinfo=
-        elif [[ -n ${shared[$t]:-} ]]; then portinfo=' · port shared with the main network'
-        else portinfo=' · port only for nslanes'; fi
-        out=" $(paint $ACC bold "$t")  $(paint $DIM "${types[$t]} · $(state_of "$t") · $([[ -n $perm ]] && echo permanent || echo 'on demand') · programs: ${progs:-none} · proxy: $proxy$portinfo")"$'\e[K\n\e[K\n'
-        for i in "${!items[@]}"; do
-            if (( i == sel )); then s="$(paint $ACC bold '❯')"; else s=' '; fi
-            out+="$s $(( i + 1 ))  $(pad "${items[i]}" 10) ${descs[i]}"$'\e[K\n'
-        done
-        out+=$'\e[K\n'"$(paint $DIM '↑↓ select · Enter or number chooses · ← / Esc / q back')"$'\e[K\n'
-        screen "$out"
-
+        draw_tunnel "$t"
         key=$(read_key 2)
         case $key in
             q|esc|left|h|b|$'\x04') return 0 ;;
@@ -406,10 +519,12 @@ tunnel_menu() {
 menu() {
     local key sel=0
     load_tunnels
+    term_width
     (( ${#tunnels[@]} )) || die "no tunnels in /etc/nslanes/tunnels"
     msgs=()
     tty_saved=$(stty -g)
     trap 'stty "$tty_saved"; printf "\e[?25h"' EXIT
+    trap 'term_width; printf "\e[H\e[2J"' WINCH
     stty -echo -icanon
     printf '\e[?25l\e[H\e[2J'
     while :; do
@@ -616,6 +731,8 @@ version_cmd() {
     done <<<"$out"
 }
 
+[[ ${BASH_SOURCE[0]} != "$0" ]] && return 0    # sourced by tests/menu/render.sh: only the functions
+
 # --- main ----------------------------------------------------------------------------------------------------
 # One block, read as a whole before it runs: bash reads a script as it goes, and what is in the file by the time a
 # program in the tunnel ends may be another version.
@@ -640,6 +757,7 @@ done
 (( $# )) || die "which tunnel? (nslanes --help)"
 tunnel=$1
 shift
+[[ ${1:-} != @(-4|-6|--ipv4|--ipv6) ]] || die "$1 goes before the tunnel: nslanes $1 $tunnel${2:+ $2 …}"
 (( $# )) || set -- "${SHELL:-/bin/bash}"
 check_helper
 

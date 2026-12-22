@@ -21,19 +21,8 @@ expect 'make install' 'installed nslanes 0.0.0-vmtest.*rc=0' -- make -s install 
 usermod -aG nslanes tester
 
 # --- PKI and server ---
-# the test's own servers run from a copy of openvpn under a plain label: SELinux confines openvpn by the label of
-# its binary (openvpn_t), and the servers' files in /root are not for it – the policy under test is the client's
-install -m 0755 "$(command -v openvpn)" /usr/local/bin/openvpn-testserver
-mkdir -p /root/pki && cd /root/pki || exit 1
-ec() { openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$1.key" -subj "/CN=$1" "${@:2}" 2>/dev/null; }
-ec ca -x509 -days 2 -out ca.crt
-ec server -out server.csr
-openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -out server.crt \
-    -extfile <(printf 'extendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyAgreement\n') 2>/dev/null
-ec client -out client.csr
-openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -out client.crt \
-    -extfile <(printf 'extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature,keyAgreement\n') 2>/dev/null
-timeout 20 openvpn-testserver --genkey secret tc.key
+ovpn_pki
+cd /root/pki || exit 1
 cat >/root/ovauth.sh <<'EOF'
 #!/bin/sh
 [ "$(sed -n 1p "$1")" = user ] && [ "$(sed -n 2p "$1")" = secret ]
@@ -66,9 +55,7 @@ verify-client-cert none
 username-as-common-name
 verb 3
 EOF
-# cloud-init (Debian 13) runs this under a Type=notify unit: with NOTIFY_SOCKET set, OpenVPN built with
-# systemd does not fork for --daemon and the script would hang here
-env -u NOTIFY_SOCKET timeout 30 openvpn-testserver --config server.conf --daemon --log /root/server.log </dev/null; echo "server rc=$?"
+ovpn_daemon server.conf /root/server.log; echo "server rc=$?"
 sysctl -qw net.ipv4.ip_forward=1
 nft add table ip nat; nft 'add chain ip nat post { type nat hook postrouting priority 100; }'; nft add rule ip nat post ip saddr 10.98.0.0/24 masquerade
 (cd /tmp && setsid python3 -m http.server --bind :: 8000 >/dev/null 2>&1 &)
@@ -187,7 +174,7 @@ push "dhcp-option DNS 10.0.2.3"
 keepalive 10 60
 verb 3
 EOF
-env -u NOTIFY_SOCKET timeout 30 openvpn-testserver --config /root/pki/server2.conf --daemon --log /root/server2.log </dev/null
+ovpn_daemon /root/pki/server2.conf /root/server2.log
 echo "server2 rc=$?"
 echo '127.0.0.1 vpn.nslanes.test' >>/etc/hosts
 sleep 3
@@ -210,7 +197,7 @@ env -u NOTIFY_SOCKET timeout 20 openvpn-testserver --genkey tls-crypt-v2-server 
 env -u NOTIFY_SOCKET timeout 20 openvpn-testserver --tls-crypt-v2 /root/pki/tc2s.key --genkey tls-crypt-v2-client /root/pki/tc2c.key
 sed -e 's/^port .*/port 1196/; s/^proto .*/proto udp/; s/^dev .*/dev tunsrv3/; s/^server .*/server 10.96.0.0 255.255.255.0/' \
     -e 's|^tls-auth .*|tls-crypt-v2 /root/pki/tc2s.key|' /root/pki/server2.conf >/root/pki/server3.conf
-env -u NOTIFY_SOCKET timeout 30 openvpn-testserver --config /root/pki/server3.conf --daemon --log /root/server3.log </dev/null
+ovpn_daemon /root/pki/server3.conf /root/server3.log
 sleep 2
 {
     printf 'client\ndev tun\nproto udp\nremote 127.0.0.1 1196\nremote-cert-tls server\nverb 3\n'
@@ -222,8 +209,20 @@ chmod 600 /etc/nslanes/tunnels/ovtc2.ovpn
 expect_T 'tls-crypt-v2' 'ov-ovtc2 .*10\.96\.0\.[0-9]+/24.*200.*rc=0' 'nslanes ovtc2 sh -c "ip -br addr; curl -s -m 5 -o /dev/null -w \"%{http_code}\n\" http://10.96.0.1:8000/"'
 T 'sudo -n /usr/local/libexec/nslanes-helper stop ovtc2'
 
+echo '##### a tunnel whose server does not answer does not hold up the others'
+{ printf 'client\nproto udp\nremote 203.0.113.1 1194\n'
+  for b in ca:ca.crt cert:client.crt key:client.key; do
+      printf '<%s>\n' "${b%%:*}"; cat "/root/pki/${b#*:}"; printf '</%s>\n' "${b%%:*}"
+  done; } >/etc/nslanes/tunnels/ovdead.ovpn
+chmod 600 /etc/nslanes/tunnels/ovdead.ovpn
+T 'setsid nslanes ovdead true >/dev/null 2>&1 </dev/null & sleep 2'
+expect 'it is still starting' '^activating' -- systemctl is-active nslanes@ovdead
+expect_T 'another tunnel starts meanwhile' 'in time' 'timeout 20 nslanes ovcert true && echo in time'
+r systemctl stop nslanes@ovdead
+expect_T 'an option after the tunnel' 'goes before the tunnel: nslanes -6 ovcert curl.*rc=1' 'nslanes ovcert -6 curl'
+
 expect_T 'proxy off' 'is off.*rc=0' 'nslanes --proxy ov off'
-failed_units nslanes@ovbad.service
+failed_units nslanes@ovbad.service nslanes@ovdead.service
 r journalctl -b --no-pager -o cat -p warning -u 'nslanes*'
 denials
 end_test

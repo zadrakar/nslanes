@@ -1,3 +1,4 @@
 # SPDX-License-Identifier: MIT
 d /etc/nslanes/tunnels 0700 root root -
 d /run/nslanes 0755 root root -
+d /run/nslanes/health 0750 root nslanes -

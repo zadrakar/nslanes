@@ -46,7 +46,7 @@ FILES = $(BINDIR)/nslanes $(HELPER) \
 	$(MANDIR)/man1/nslanes.1 $(ZSHCOMPDIR)/_nslanes $(BASHCOMPDIR)/nslanes
 
 SCRIPTS = nslanes nslanes-helper completions/nslanes.bash $(wildcard tools/*)
-TESTS = $(wildcard tests/vm/*.sh)
+TESTS = $(wildcard tests/vm/*.sh tests/menu/*.sh tests/watch/*.sh)
 
 .PHONY: all version install-files install uninstall check-installed check check-man release-check
 
@@ -136,6 +136,8 @@ check: check-man
 	$(SHELLCHECK) -x $(SCRIPTS) $(TESTS)
 	for f in $(SCRIPTS) $(TESTS); do bash -n $$f || exit 1; done
 	zsh -n completions/_nslanes
+	tests/menu/render.sh
+	tests/watch/sim.sh
 	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
 	$(MAKE) --no-print-directory -s DESTDIR=$$tmp PREFIX=/usr LIBEXECDIR=/usr/lib/nslanes install-files >/dev/null && \
 	mkdir $$tmp/units && cd $$tmp/units && \
