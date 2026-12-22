@@ -6,7 +6,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y shellcheck zsh
-      - run: shellcheck -x nslanes nslanes-helper completions/nslanes.bash tests/vm/*.sh
-      - run: for f in nslanes nslanes-helper completions/nslanes.bash tests/vm/*.sh; do bash -n "$f"; done
-      - run: zsh -n completions/_nslanes
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get update && sudo apt-get install -y make mandoc shellcheck zsh
+      - run: make check

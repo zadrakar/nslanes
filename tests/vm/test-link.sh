@@ -17,7 +17,7 @@ pkgs dhcpcd microsocks nftables make curl sudo openssh-server
 echo "dhcpcd: $(dhcpcd --version | head -1); user: $(getent passwd dhcpcd)"
 add_tester
 cd /root/src || exit 1
-r make -s install VERSION=0.0.0-vmtest
+expect 'make install' 'installed nslanes 0.0.0-vmtest.*rc=0' -- make -s install VERSION=0.0.0-vmtest
 usermod -aG nslanes tester
 nic() { ip -o link | awk -v m="$1" '$0 ~ m { sub(":", "", $2); print $2 }'; }
 p2=$(nic 52:54:00:12:34:57) p3=$(nic 52:54:00:12:34:58) main=$(ip route show default | awk '{ print $5; exit }')
@@ -55,93 +55,93 @@ md5_before=$(md5sum /etc/resolv.conf) route_before=$(routes) host_before=$(</pro
 cp /etc/resolv.conf /root/resolv.before
 
 echo '##### overview'
-T 'nslanes'
+expect_T 'overview' 'bench +link +down +on demand.*rc=0' 'nslanes'
 
 echo '##### case A: a device on the desk, in the subnet of the main network'
-T 'nslanes bench sh -c "ip -br addr; ip route; cat /etc/resolv.conf"'
-T 'nslanes bench curl -s -m 5 http://10.0.2.100/'
-r curl -s -m 5 -o /dev/null -w '%{http_code}\n' http://10.0.2.100/
-T 'nslanes bench curl -s -m 5 -o /dev/null -w "%{http_code}\n" https://deb.debian.org/'
+expect_T 'static address' '10\.0\.2\.50/24.*rc=0' 'nslanes bench sh -c "ip -br addr; ip route; cat /etc/resolv.conf"'
+expect_T 'the device on the desk' 'bench device.*rc=0' 'nslanes bench curl -s -m 5 http://10.0.2.100/'
+expect 'the main network does not reach it' '000.*rc=[1-9]' -- curl -s -m 5 -o /dev/null -w '%{http_code}\n' http://10.0.2.100/
+expect_T 'the tunnel does not reach the internet' '000.*rc=[1-9]' 'nslanes bench curl -s -m 5 -o /dev/null -w "%{http_code}\n" https://deb.debian.org/'
 echo '##### while a program runs: the port is not in the main network, another tunnel cannot take it'
 T 'setsid nslanes bench sleep 30 >/dev/null 2>&1 </dev/null & sleep 3'
-r ip -br link
-T 'nslanes xy true'
+expect 'the port left the main network' "!$p2 " -- ip -br link
+expect_T 'another tunnel cannot take the port' 'no network port with the MAC address.*rc=1' 'nslanes xy true'
 echo '##### stop while the program still runs: the port comes back at once, down and without addresses'
 echo '      (with a namespace called 1 next to it: the port must still go to the main network)'
 r ip netns add 1
 T "sudo -n $H stop bench"
-r ip -br link show dev "$p2"
-r ip -br addr show dev "$p2"
-r ip -n 1 -br link
+expect 'stop: the port is back' 'DOWN.*52:54:00:12:34:57.*rc=0' -- ip -br link show dev "$p2"
+expect 'stop: without addresses' '!10\.0\.2\.' -- ip -br addr show dev "$p2"
+expect 'not in the namespace called 1' '!52:54' -- ip -n 1 -br link
 r ip netns delete 1
 
 echo '##### case B: a network with DHCP (the same port by its MAC address)'
-T 'time nslanes xy sh -c "ip -br addr; ip route; cat /etc/resolv.conf"'
-T 'nslanes xy curl -s -m 10 -o /dev/null -w "%{http_code}\n" https://deb.debian.org/'
-T 'nslanes xy curl -s -m 5 http://10.0.2.100/'
+expect_T 'DHCP: address, route, DNS' '10\.0\.2\.[0-9]+/24.*default via 10\.0\.2\.2.*nameserver 10\.0\.2\.3.*rc=0' 'time nslanes xy sh -c "ip -br addr; ip route; cat /etc/resolv.conf"'
+soft_expect_T 'internet through the port' '200.*rc=0' 'nslanes xy curl -s -m 10 -o /dev/null -w "%{http_code}\n" https://deb.debian.org/'
+expect_T 'DHCP: the device on the desk' 'bench device.*rc=0' 'nslanes xy curl -s -m 5 http://10.0.2.100/'
 T 'nslanes -4 xy curl -s -m 10 -o /dev/null -w "%{http_code}\n" https://deb.debian.org/'
 echo '##### on demand: down once nothing runs in it (its own dhcpcd does not count)'
 for (( i = 0; i < 20; i++ )); do systemctl -q is-active nslanes@xy || break; sleep 1; done
-r systemctl is-active nslanes@xy
+expect 'on demand: down with its dhcpcd' 'inactive' -- systemctl is-active nslanes@xy
 r journalctl -b --no-pager -o cat -u nslanes@xy
 r ls -A /run/dhcpcd
 echo '##### proxy'
-T 'nslanes --proxy xy on'
-r curl -s -m 15 -x socks5h://127.0.0.1:1081 http://10.0.2.100/
+expect_T 'proxy on' '127\.0\.0\.1:1081.*rc=0' 'nslanes --proxy xy on'
+expect 'through the proxy' 'bench device.*rc=0' -- curl -s -m 15 -x socks5h://127.0.0.1:1081 http://10.0.2.100/
 r curl -s -m 15 -o /dev/null -w '%{http_code}\n' -x socks5h://127.0.0.1:1081 https://deb.debian.org/
-T 'nslanes --proxy xy off'
+expect_T 'proxy off' 'is off.*rc=0' 'nslanes --proxy xy off'
 echo '##### DHCP: stop while a program still runs: the port comes back at once'
 T 'setsid nslanes xy sleep 15 >/dev/null 2>&1 </dev/null & sleep 10'
 r ls /run/nslanes/tmp /run/nslanes/owned
 T "sudo -n $H stop xy"
-r ip -br link show dev "$p2"
+expect 'DHCP: stop with a program, the port is back' 'DOWN.*52:54:00:12:34:57.*rc=0' -- ip -br link show dev "$p2"
 r ip netns list
 r ls /run/nslanes/tmp /run/nslanes/owned
 r journalctl -b --no-pager -o cat -u nslanes@xy -n 12
 sleep 8
 echo '##### permanent, then dhcpcd killed alone: the unit fails, the port comes back'
 T "sudo -n $H enable xy"
-r systemctl show -P StatusText nslanes@xy
+expect 'status: the lease' 'lease 10\.0\.2\.[0-9]+ on' -- systemctl show -P StatusText nslanes@xy
 mp=$(systemctl show -P MainPID nslanes@xy); dh=$(pgrep -P "$mp" -x dhcpcd); echo "main=$mp dhcpcd=$dh"
 r kill -TERM "$dh"
 sleep 3
-r systemctl is-active nslanes@xy
+expect 'dhcpcd killed: the unit fails' 'failed' -- systemctl is-active nslanes@xy
 r journalctl -b --no-pager -o cat -u nslanes@xy -n 6
-r ip -br link show dev "$p2"
+expect 'dhcpcd killed: the port is back' 'DOWN.*52:54:00:12:34:57.*rc=0' -- ip -br link show dev "$p2"
 T "sudo -n $H disable xy"
-r pgrep -a dhcpcd
+expect 'no dhcpcd left' 'rc=1' -- pgrep -a dhcpcd
 
 echo '##### no DHCP in the network: the start fails after 30 s, the port comes back'
-T 'time nslanes nodhcp true'
-r ip -br link show dev "$p3"
+expect_T 'no DHCP: refused after 30 s' 'no lease from a DHCP server.*real.*0m(29|3[0-4]).*rc=1' 'time nslanes nodhcp true'
+expect 'no DHCP: the port is back' 'DOWN.*52:54:00:12:34:58.*rc=0' -- ip -br link show dev "$p3"
 
 echo '##### refused'
-T 'nslanes mainport true'
-T 'nslanes gone true'
+expect_T "refused: the main network's port" 'is in use by the main network.*rc=1' 'nslanes mainport true'
+expect_T 'refused: no such device' 'nosuch0 is not in the main network.*rc=1' 'nslanes gone true'
 r ip link add dummy0 type dummy
 r ip link add ghost0 address 02:00:00:00:00:99 type dummy
-T 'nslanes virt true'
-T 'nslanes ghost true'
+expect_T 'refused: a virtual device' 'a virtual device.*rc=1' 'nslanes virt true'
+expect_T 'refused: the MAC address of a virtual device' 'no network port with the MAC address.*rc=1' 'nslanes ghost true'
 r ip link delete dummy0
 r ip link delete ghost0
 r ip link add link "$p3" name "$p3.7" type vlan id 7
-T 'nslanes nodhcp true'
+expect_T 'refused: a port with a VLAN' 'carries other network devices.*rc=1' 'nslanes nodhcp true'
 r ip link delete "$p3.7"
 if systemctl -q is-active systemd-networkd; then    # a port networkd manages
     printf '[Match]\nName=%s\n[Network]\nLinkLocalAddressing=no\n' "$p3" >/etc/systemd/network/04-nslanes-test.network
     networkctl reload; sleep 2
     r networkctl list --no-legend "$p3"
-    T 'nslanes nodhcp true'
+    expect_T 'refused: a port networkd manages' 'systemd-networkd manages.*rc=1' 'nslanes nodhcp true'
     rm /etc/systemd/network/04-nslanes-test.network; networkctl reload
 fi
 if systemctl -q is-active NetworkManager; then      # a port NetworkManager manages
     nm_ports 52:54:00:12:34:57
     r nmcli -t -f DEVICE,STATE device
-    T 'nslanes nodhcp true'
+    expect_T 'refused: a port NetworkManager manages' 'NetworkManager manages.*rc=1' 'nslanes nodhcp true'
     nm_ports 52:54:00:12:34:57 52:54:00:12:34:58
     ip address flush dev "$p3"; ip link set "$p3" down
 fi
-T 'nslanes badkey true'
+expect_T 'refused: an unknown key' 'unknown key COLOUR.*rc=1' 'nslanes badkey true'
 r ip -br link
 
 echo '##### a port shared with the main network (SHARE=yes, nslanes-helper port share|keep)'
@@ -150,8 +150,8 @@ printf '# shared with the main network\nDEVICE=%s\nDHCP=yes\n' "$p2" >$t/shared.
 chmod 600 $t/mark.link $t/shared.link
 # where dhcp-check.py stops reading: from here on the main network's own DHCP client uses the port too
 T 'nslanes mark curl -s -m 5 -o /dev/null -w "%{http_code}\n" http://10.0.2.100/'
-T "sudo -n $H port shared share"    # not in the group's rule: an administrator decides
-T 'nslanes --port shared share'     # sudo asks for a password, there is no terminal
+expect_T 'port is not for the group' 'password is required.*rc=1' "sudo -n $H port shared share"    # not in the group's rule: an administrator decides
+expect_T '--port asks for a password' 'password is required.*rc=1' 'nslanes --port shared share'    # sudo asks for a password, there is no terminal
 nm=
 if systemctl -q is-active NetworkManager; then
     nm=1
@@ -161,30 +161,30 @@ if systemctl -q is-active NetworkManager; then
 else
     printf '[Match]\nName=%s\n[Network]\nDHCP=yes\n' "$p2" >/etc/systemd/network/04-nslanes-shared.network
 fi
-r "$H" port shared share
-r cat $t/shared.link
+expect 'port share' 'is shared – SHARE=yes.*xy uses the same port.*rc=0' -- "$H" port shared share
+expect 'SHARE=yes written' 'SHARE=yes' -- cat $t/shared.link
 if [[ -n $nm ]]; then
     r cat /etc/NetworkManager/conf.d/90-nslanes.conf
-    r sh -c 'NetworkManager --print-config | grep unmanaged-devices'
+    expect "other files' lists stay" 'dummy7.*52:54:00:12:34:58' -- sh -c 'NetworkManager --print-config | grep unmanaged-devices'
 else
     networkctl reload
 fi
 waitaddr() { local i; for (( i = 0; i < 40; i++ )); do [[ -z $(ip -4 -o address show dev "$1" scope global 2>/dev/null) ]] || break; sleep 0.5; done; }
 waitaddr "$p2"
-r ip -br address show dev "$p2"
-T 'nslanes --port'
-T 'nslanes xy true'                 # not shared: refused while the main network has the port
+expect 'shared: the main network uses the port' '10\.0\.2\.[0-9]+/24' -- ip -br address show dev "$p2"
+expect_T '--port lists' 'shared +shared: the main network.*xy +only for nslanes' 'nslanes --port'
+expect_T 'shared: a tunnel without SHARE refuses' 'is in use by the main network.*rc=1' 'nslanes xy true'    # not shared: refused while the main network has the port
 T 'nslanes shared sh -c "ip -br addr; ip route"'
-T 'nslanes shared curl -s -m 5 http://10.0.2.100/'
+expect_T 'shared: the tunnel takes the port' 'bench device.*rc=0' 'nslanes shared curl -s -m 5 http://10.0.2.100/'
 T 'setsid nslanes shared sleep 20 >/dev/null 2>&1 </dev/null & sleep 8'
-r ip -br address show dev "$p2"
+expect 'shared: gone from the main network' 'does not exist.*rc=1' -- ip -br address show dev "$p2"
 r ip route show dev "$p2"
 T "sudo -n $H stop shared"
 waitaddr "$p2"
-r ip -br address show dev "$p2"    # the main network has it again
+expect 'shared: the main network has it again' '10\.0\.2\.[0-9]+/24' -- ip -br address show dev "$p2"    # the main network has it again
 [[ -z $nm ]] || r nmcli -t -f DEVICE,STATE,CONNECTION device
-r "$H" port shared keep
-r cat $t/shared.link
+expect 'port keep' 'for nslanes only – SHARE=no.*rc=0' -- "$H" port shared keep
+expect 'SHARE=no written' 'SHARE=no' -- cat $t/shared.link
 if [[ -n $nm ]]; then
     r cat /etc/NetworkManager/conf.d/90-nslanes.conf
     r nmcli -t -f DEVICE,STATE device
@@ -192,7 +192,7 @@ if [[ -n $nm ]]; then
     T 'nslanes xy true'             # only for nslanes again
     sleep 3                         # until the watcher has taken xy down
     echo '[main]' >>/etc/NetworkManager/conf.d/90-nslanes.conf
-    r "$H" port shared share        # more than nslanes' list in its file: refused, nothing changed
+    expect 'a file with more in it is refused' 'more than the list of ports.*rc=125' -- "$H" port shared share    # more than nslanes' list in its file: refused, nothing changed
     r cat $t/shared.link
     nmcli connection delete nslanes-shared >/dev/null
     rm /etc/NetworkManager/conf.d/50-nslanes-test.conf
@@ -202,21 +202,20 @@ else
     networkctl reload; sleep 2
 fi
 ip address flush dev "$p2"; ip link set "$p2" down
-T 'nslanes xy true'
-r env NSLANES_LINK=xy reason=BOUND "$H"
+expect_T 'only for nslanes again' '\[rc=0' 'nslanes xy true'
+expect "dhcpcd's script only from its unit" "only as dhcpcd's script.*rc=125" -- env NSLANES_LINK=xy reason=BOUND "$H"
 echo 'touch /tmp/pwned-env' >/tmp/benv.sh
-r env 'BASH_FUNC_systemctl%%=() { touch /tmp/pwned-func; }' BASH_ENV=/tmp/benv.sh NSLANES_LINK=xy reason=BOUND "$H"
-r ls /tmp/pwned-func /tmp/pwned-env
-T "NSLANES_LINK=xy reason=BOUND sudo -n $H"
+expect 'nothing from the environment' "only as dhcpcd's script.*rc=125" -- env 'BASH_FUNC_systemctl%%=() { touch /tmp/pwned-func; }' BASH_ENV=/tmp/benv.sh NSLANES_LINK=xy reason=BOUND "$H"
+expect 'nothing from the environment ran' '!(^|[[:space:]])/tmp/pwned' -- ls /tmp/pwned-func /tmp/pwned-env
+expect_T "dhcpcd's script is not for the group" 'password is required.*rc=1' "NSLANES_LINK=xy reason=BOUND sudo -n $H"
 
 echo '##### the main network is untouched'
-[[ $(md5sum /etc/resolv.conf) == "$md5_before" ]] && echo "main resolv.conf unchanged" ||
-    { echo "MAIN RESOLV.CONF CHANGED"; diff /root/resolv.before /etc/resolv.conf; }
-[[ $(routes) == "$route_before" ]] && echo "main routes unchanged" || { echo "MAIN ROUTES CHANGED"; routes; }
-[[ $(ls -A /var/lib/dhcpcd 2>&1) == "$lib_before" ]] && echo "/var/lib/dhcpcd unchanged ($lib_before)" || echo "/var/lib/dhcpcd CHANGED: $(ls -A /var/lib/dhcpcd)"
-[[ $(</proc/sys/kernel/hostname) == "$host_before" ]] && echo "hostname unchanged" || echo "HOSTNAME CHANGED: $(</proc/sys/kernel/hostname)"
+check 'main resolv.conf unchanged' test "$(md5sum /etc/resolv.conf)" = "$md5_before" || diff /root/resolv.before /etc/resolv.conf
+check 'main routes unchanged' test "$(routes)" = "$route_before" || routes
+check '/var/lib/dhcpcd unchanged' test "$(ls -A /var/lib/dhcpcd 2>&1)" = "$lib_before" || ls -A /var/lib/dhcpcd
+check 'hostname unchanged' test "$(</proc/sys/kernel/hostname)" = "$host_before"
 T 'nslanes'
-r systemctl --failed --no-legend
+failed_units nslanes@{badkey,ghost,gone,mainport,nodhcp,virt}.service
 r journalctl -b --no-pager -o cat -p warning -u 'nslanes*'
 denials
 end_test

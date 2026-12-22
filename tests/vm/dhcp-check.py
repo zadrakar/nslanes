@@ -3,7 +3,7 @@
 address FIRST on to the first packet of the address LAST (the tunnels on the port before the test shares it with
 the main network; what the system's network manager sends outside that does not count): the options of their
 messages, and whether one carried the host name NAME (12), a vendor class (60) or a client identifier (61).
-nslanes' dhcpcd must send none of them."""
+nslanes' dhcpcd must send none of them: exit status 1 when it did, or when there was no message at all."""
 import struct
 import sys
 
@@ -42,3 +42,4 @@ while off + 16 <= len(data):
         i += 2 + length
 print(f'{msgs} DHCP messages from clients, options {sorted(seen)}; '
       + (f'NOT EXPECTED: options {sorted(set(bad))}' if bad else 'no host name, vendor class or client identifier'))
+sys.exit(1 if bad or not msgs else 0)

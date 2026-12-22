@@ -37,13 +37,34 @@
 #   nslanes -4 warp firefox                                          # a site that misbehaves over IPv6
 #   nslanes --proxy warp on && curl -x socks5h://127.0.0.1:1081 https://www.cloudflare.com/cdn-cgi/trace
 #
-# Tunnels are /etc/nslanes/tunnels/TUNNEL.conf (WireGuard, wg-quick format), TUNNEL.ovpn (OpenVPN, the user
-# name and password in TUNNEL.auth) or TUNNEL.link (a network port of this machine with whatever is on its
-# cable, which the rest of the system does not see). An on-demand tunnel comes up with the first program (or
-# proxy connection) and goes down after the last one ends; a permanent one runs all the time. The root work is
-# done by nslanes-helper through sudo (members of the group nslanes); it switches back to you before running the
-# program. Programs in a tunnel get NSLANES_TUNNEL=TUNNEL, with -4/-6 also NSLANES_IP=4 or 6. Settings:
-# /etc/nslanes/nslanes.conf.
+# Tunnels:
+#   An on-demand tunnel comes up with the first program (or proxy connection) and goes down after the last one
+#   ends; a permanent one runs all the time. Programs in a tunnel have no other network: when it goes down, they
+#   have none. The root work is done by nslanes-helper through sudo (members of the group nslanes); it switches
+#   back to you before running the program.
+#
+# Files:
+#   /etc/nslanes/tunnels/TUNNEL.conf
+#                               a WireGuard tunnel (wg-quick format)
+#   /etc/nslanes/tunnels/TUNNEL.ovpn
+#                               an OpenVPN tunnel (a client configuration)
+#   /etc/nslanes/tunnels/TUNNEL.auth
+#                               its user name and password (two lines), when the provider needs them
+#   /etc/nslanes/tunnels/TUNNEL.link
+#                               a network port of this machine with whatever is on its cable, which the rest of
+#                               the system does not see
+#   /etc/nslanes/nslanes.conf   settings
+#
+# Environment:
+#   NSLANES_FIREFOX_PROFILE     the Firefox profile to use instead of "nslanes"
+#   NSLANES_TUNNEL              set in the programs: the name of the tunnel they run in
+#   NSLANES_IP                  set in the programs with -4/-6: 4 or 6
+#
+# Exit status:
+#   The exit status of the program that ran in the tunnel, or:
+#   1                           an error of nslanes
+#   125                         an error of the helper (it did not run the program); 1 when standard error is not
+#                               a terminal
 set -euo pipefail
 
 VERSION='@VERSION@'
@@ -596,6 +617,9 @@ version_cmd() {
 }
 
 # --- main ----------------------------------------------------------------------------------------------------
+# One block, read as a whole before it runs: bash reads a script as it goes, and what is in the file by the time a
+# program in the tunnel ends may be another version.
+{
 (( $# )) || { if [[ -t 0 && -t 1 ]]; then menu; else overview; fi; exit 0; }
 case $1 in
     --proxy)   shift; proxy_cmd "$@"; exit 0 ;;
@@ -653,3 +677,4 @@ else
     cat -- "$errfile" >&2
 fi
 exit "$rc"
+}

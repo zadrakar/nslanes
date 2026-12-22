@@ -1,0 +1,163 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# mkman – the manual page nslanes(1) on standard output, generated from what documents nslanes already: the header
+# of nslanes (what --help prints), the keys of TUNNEL.link from the helper, nslanes.conf.example and man/tail.man.
+# VERSION=X.Y.Z: the version for the footer; the date is the one of its changelog section, else of the last commit.
+set -euo pipefail
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+version=${VERSION:-0.0.0}
+date=$(tools/changelog-section --date "$version" 2>/dev/null) || date=$(git log -1 --format=%cs 2>/dev/null) || date=
+
+# The sources, each with a mark of its own before the lines. awk works with bytes (LC_ALL=C): the column of the
+# descriptions counts them, and everything before it is ASCII.
+page=$({
+    echo '@header'
+    sed -n '4,/^set -/{/^set -/d;s/^#//;s/^ //;p}' nslanes
+    echo '@link'
+    sed -n '/^# man: link keys$/,/^# man: end$/{/^# man: /d;s/^#//;s/^ //;p}' nslanes-helper
+    echo '@settings'
+    cat nslanes.conf.example
+} | awk -v version="$version" -v date="$date" '
+    # bs TEXT – backslashes (first); glyphs TEXT – the characters outside ASCII the sources use (last: their names
+    # contain hyphens)
+    function bs(s) { gsub(/\\/, "\\e", s); return s }
+    function glyphs(s) {
+        gsub(/–/, "\\(en", s); gsub(/—/, "\\(em", s); gsub(/…/, "...", s)
+        gsub(/↑/, "\\(ua", s); gsub(/↓/, "\\(da", s); gsub(/←/, "\\(<-", s); gsub(/→/, "\\(->", s)
+        return s
+    }
+    # literal TEXT – every hyphen as a minus sign, so that it can be copied and searched for
+    function literal(s) { s = bs(s); gsub(/-/, "\\-", s); return glyphs(s) }
+    # prose TEXT – only the hyphens of options (at the start of a word)
+    function prose(s,    out, c, i, prev) {
+        s = bs(s); prev = " "
+        for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            out = out (c == "-" && prev ~ /[ (\/"-]/ ? "\\-" : c)
+            prev = c
+        }
+        return guard(glyphs(out))
+    }
+    # guard LINE – a dot or an apostrophe at its start would be a request
+    function guard(s) { return s ~ /^[.\x27]/ ? "\\&" s : s }
+    # command TEXT – bold, the placeholders in italics
+    function command(s,    out) {
+        s = literal(s)
+        while (match(s, /[A-Z][A-Z]+/)) {
+            out = out substr(s, 1, RSTART - 1) "\\fI" substr(s, RSTART, RLENGTH) "\\fB"
+            s = substr(s, RSTART + RLENGTH)
+        }
+        return "\\fB" out s "\\fR"
+    }
+    function flush() { if (text != "") print prose(text); text = "" }
+    function add(s) { sub(/^ +/, "", s); text = (text == "" ? s : text " " s) }
+    function section(name) { flush(); print ".SH " name; entry = 0 }
+    function entry_start(left) { flush(); print ".TP"; print left; entry = 1 }
+
+    $0 == "@header" || $0 == "@link" || $0 == "@settings" {
+        if (mode == "@header") options()
+        flush()
+        mode = $0; part = ""
+        if (mode == "@link") {
+            print ".SH TUNNEL FILES"
+            print "The formats of WireGuard (wg\\-quick) and OpenVPN are described in their own manual pages. A network"
+            print "port, \\fITUNNEL\\fB.link\\fR, has these keys, one per line:"
+        } else if (mode == "@settings") {
+            print ".SH SETTINGS"
+        }
+        next
+    }
+
+    mode == "@header" && !named {
+        # the first line: nslanes – what it does
+        i = index($0, " – ")
+        printf ".TH NSLANES 1 \"%s\" \"nslanes %s\" \"User Commands\"\n", date, literal(version)
+        print ".SH NAME"
+        print substr($0, 1, i - 1) " \\- " prose(substr($0, i + length(" – ")))
+        named = 1
+        next
+    }
+    mode == "@header" && /^[A-Z][A-Za-z ]*:$/ {
+        if (part == "Usage") options()
+        flush()
+        part = substr($0, 1, length($0) - 1)
+        if (part != "Usage") section(toupper(part))
+        if (part == "Examples") print ".nf"
+        next
+    }
+    mode == "@header" && part == "Usage" { if ($0 != "") usage[++n] = $0; next }
+    mode == "@header" && part == "Examples" {
+        if ($0 == "") { print ".fi"; part = "" } else { sub(/^  /, ""); print guard(literal($0)) }
+        next
+    }
+    mode == "@header" && $0 == "" { flush(); next }
+    mode == "@header" { described($0, 31); next }
+
+    # described LINE COLUMN – "  LEFT   description", its continuation, or a line of prose
+    function described(s, col,    left) {
+        if (s ~ /^  [^ ]/ && (substr(s, col - 2, 2) == "  " || s ~ /^  \/[^ ]+$/)) {
+            left = substr(s, 3, col - 3); sub(/ +$/, "", left)
+            if (s ~ /^  \/[^ ]+$/) left = substr(s, 3)
+            entry_start(part == "Environment" ? "\\fB" literal(left) "\\fR" : command(left))
+            if (substr(s, col - 2, 2) == "  ") add(substr(s, col))
+        } else {
+            add(s)
+        }
+    }
+
+    # the usage: first all forms (SYNOPSIS), then each with its description
+    function options(    i, s, left) {
+        if (!n) return
+        print ".SH SYNOPSIS"
+        print ".nf"
+        for (i = 1; i <= n; i++) if (usage[i] ~ /^  [^ ]/) print command(form(usage[i]))
+        print ".fi"
+        print ".SH DESCRIPTION"
+        for (i = 1; i <= n; i++) {
+            s = usage[i]
+            if (s ~ /^  [^ ]/) {
+                left = form(s)
+                entry_start(command(left))
+                s = substr(s, 3 + length(left))
+            }
+            if (s != "") add(s)
+        }
+        flush()
+        n = 0
+    }
+    # form LINE – the command in the left column (a longer one has the line for itself)
+    function form(s) {
+        if (length(s) >= 31 && substr(s, 29, 2) == "  ") s = substr(s, 1, 30)
+        s = substr(s, 3); sub(/ +$/, "", s)
+        return s
+    }
+
+    mode == "@link" {
+        if (match($0, /^  [^ ].*   +/)) {
+            left = substr($0, 3, RLENGTH - 2); sub(/ +$/, "", left)
+            rest = substr($0, RLENGTH + 1)
+            entry_start(command(left))
+            add(rest)
+        } else {
+            add($0)
+        }
+        next
+    }
+    mode == "@settings" {
+        if ($0 == "") { flush(); print ".PP" }
+        else if (/^#[A-Z_]+=/) { flush(); print ".RS"; print "\\fB" literal(substr($0, 2)) "\\fR"; print ".RE" }
+        else { sub(/^# ?/, ""); add($0) }
+        next
+    }
+    END { flush() }
+'
+cat man/tail.man)
+
+# the names in the static part and in case a source gets a new character
+page=${page//ž/\\[u017E]}
+if grep -n '[^ -~]' <<<"$page" >&2; then
+    echo "mkman: characters outside ASCII are left (above) – teach glyphs() what they are in groff" >&2
+    exit 1
+fi
+printf '%s\n' "$page"

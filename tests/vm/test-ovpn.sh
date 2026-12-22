@@ -17,7 +17,7 @@ echo "openvpn: $(openvpn --version | head -1)"
 PS4='+ '; set -x
 add_tester
 cd /root/src || exit 1
-r make -s install VERSION=0.0.0-vmtest
+expect 'make install' 'installed nslanes 0.0.0-vmtest.*rc=0' -- make -s install VERSION=0.0.0-vmtest
 usermod -aG nslanes tester
 
 # --- PKI and server ---
@@ -97,24 +97,27 @@ set +x
 
 echo '##### connect, addresses, routes, DNS'
 T 'nslanes --version'
-T 'nslanes'
-T 'nslanes ov sh -c "ip -br addr; ip route; ip -6 route; cat /etc/resolv.conf"'
-T 'nslanes ov curl -s -m 5 -o /dev/null -w "%{http_code}\n" http://10.98.0.1:8000/'
-T 'nslanes ov curl -s -m 10 -o /dev/null -w "%{http_code}\n" https://deb.debian.org/'
-T 'nslanes -6 ov curl -s -m 5 -o /dev/null -w "%{http_code}\n" "http://[fd98::1]:8000/"'
-T 'nslanes -4 ov curl -s -m 5 -o /dev/null -w "%{http_code}\n" "http://[fd98::1]:8000/"'
-r journalctl -b --no-pager -o cat -u nslanes@ov -g 'left out|nslanes:'
+expect_T 'overview' 'both +conflict +down.*ov +ovpn +down' 'nslanes'
+expect_T 'pushed addresses, routes and DNS' 'ov-ov .*10\.98\.0\.[0-9]+/24 fd98::[0-9a-f]+/64.*default dev ov-ov.*default dev ov-ov.*nameserver 10\.0\.2\.3.*rc=0' 'nslanes ov sh -c "ip -br addr; ip route; ip -6 route; cat /etc/resolv.conf"'
+expect_T 'through the tunnel' '200.*rc=0' 'nslanes ov curl -s -m 5 -o /dev/null -w "%{http_code}\n" http://10.98.0.1:8000/'
+soft_expect_T 'internet through the tunnel' '200.*rc=0' 'nslanes ov curl -s -m 10 -o /dev/null -w "%{http_code}\n" https://deb.debian.org/'
+expect_family '-6 allows IPv6' '200.*rc=0' 'nslanes -6 ov curl -s -m 5 -o /dev/null -w "%{http_code}\n" "http://[fd98::1]:8000/"'
+expect_family '-4 blocks IPv6' '000.*rc=[1-9]' 'nslanes -4 ov curl -s -m 5 -o /dev/null -w "%{http_code}\n" "http://[fd98::1]:8000/"'
+expect 'what is left out is reported' 'left out .*: dev script-security up route-up setenv management' -- journalctl -b --no-pager -o cat -u nslanes@ov -g 'left out|nslanes:'
 
 echo '##### the main network is untouched, the dropped lines did nothing'
-r ls /tmp/pwned-up /tmp/pwned-long
-r ss -Hltn 'sport = :7505'
-[[ $(md5sum /etc/resolv.conf) == "$md5_before" ]] && echo "main resolv.conf unchanged" || echo "MAIN RESOLV.CONF CHANGED"
-[[ $(routes) == "$route_before" ]] && echo "main routes unchanged" || { echo "MAIN ROUTES CHANGED"; diff <(echo "$route_before") <(routes); }
+expect 'the lines left out did nothing' '!(^|[[:space:]])/tmp/pwned' -- ls /tmp/pwned-up /tmp/pwned-long
+expect 'no management port' '!LISTEN' -- ss -Hltn 'sport = :7505'
+untouched() {
+    check 'main resolv.conf unchanged' test "$(md5sum /etc/resolv.conf)" = "$md5_before"
+    check 'main routes unchanged' test "$(routes)" = "$route_before" || diff <(echo "$route_before") <(routes)
+}
+untouched
 r ip -br link
 
 echo '##### proxy'
-T 'nslanes --proxy ov on'
-r curl -s -m 10 -o /dev/null -w "%{http_code}\n" -x socks5h://127.0.0.1:1081 http://10.98.0.1:8000/
+expect_T 'proxy on' 'socks5://127\.0\.0\.1:1081.*rc=0' 'nslanes --proxy ov on'
+expect 'through the proxy' '200.*rc=0' -- curl -s -m 10 -o /dev/null -w "%{http_code}\n" -x socks5h://127.0.0.1:1081 http://10.98.0.1:8000/
 
 echo '##### reconnect (SIGUSR1) while a program runs'
 T 'setsid nslanes ov sleep 90 >/dev/null 2>&1 < /dev/null & sleep 3'
@@ -134,18 +137,19 @@ T 'setsid nslanes ov sh /tmp/gapwatch.sh >/tmp/gap.log 2>&1 </dev/null & sleep 2
 init() { journalctl -b -q --no-pager -o cat -u nslanes@ov -g 'Initialization Sequence Completed' | wc -l; }
 n0=$(init)
 r kill -USR1 "$ovpid"
-for i in $(seq 30); do (( $(init) > n0 )) && break; sleep 1; done; echo "connected again after ${i}s"
+for i in $(seq 30); do (( $(init) > n0 )) && break; sleep 1; done
+if (( i < 30 )); then verdict PASS 'reconnect' "after ${i}s"; else verdict FAIL 'reconnect'; fi
 r journalctl -b --no-pager -o cat -u nslanes@ov -g 'SIGUSR1|ovpn-up|Initialization Sequence'
-T 'nslanes ov curl -s -m 5 -o /dev/null -w "%{http_code}\n" http://10.98.0.1:8000/'
-r systemctl is-active nslanes@ov
-sleep 14; r cat /tmp/gap.log
+expect_T 'through the tunnel after the reconnect' '200.*rc=0' 'nslanes ov curl -s -m 5 -o /dev/null -w "%{http_code}\n" http://10.98.0.1:8000/'
+expect 'the unit stays active' '(^|[^n])active.*rc=0' -- systemctl is-active nslanes@ov
+sleep 14; expect 'no gap during the reconnect' 'without a default route: 0 .*another device seen: 0' -- cat /tmp/gap.log
 
 echo '##### openvpn killed alone (SIGTERM): unit fails, everything cleaned up'
 r kill -TERM "$ovpid"
 sleep 4
-r systemctl is-active nslanes@ov
-r journalctl -b --no-pager -o cat -u nslanes@ov -n 4
-r ip netns list
+expect 'openvpn killed: the unit fails' 'failed' -- systemctl is-active nslanes@ov
+expect 'openvpn killed: the reason' 'openvpn ended' -- journalctl -b --no-pager -o cat -u nslanes@ov -n 4
+expect 'openvpn killed: no namespace left' '!ov' -- ip netns list
 r ip -br link
 T 'nslanes'
 pkill -x sleep || true
@@ -153,15 +157,15 @@ pkill -x sleep || true
 echo '##### stop while a program runs: inactive, not failed'
 T 'setsid nslanes ov sleep 60 >/dev/null 2>&1 < /dev/null & sleep 3'
 T 'sudo -n /usr/local/libexec/nslanes-helper stop ov'
-r systemctl is-active nslanes@ov
+expect 'stop: inactive, not failed' 'inactive' -- systemctl is-active nslanes@ov
 pkill -x sleep || true
 
 echo '##### wrong password, both files, unit-only subcommands'
-T 'nslanes ovbad true'
-T 'nslanes both true'
-T 'sudo -n /usr/local/libexec/nslanes-helper ovpn-up ov'
+expect_T 'a wrong password' 'refused the user name or password.*rc=1' 'nslanes ovbad true'
+expect_T 'two configurations' 'has several configurations.*rc=1' 'nslanes both true'
+expect_T 'ovpn-up is not for the group' 'password is required.*rc=1' 'sudo -n /usr/local/libexec/nslanes-helper ovpn-up ov'
 T 'script_type=up dev=ov-ov /usr/local/libexec/nslanes-helper ovpn-up ov'
-r /usr/local/libexec/nslanes-helper ovpn-up ov
+expect 'ovpn-up only from its unit' 'runs only as OpenVPN.*rc=125' -- /usr/local/libexec/nslanes-helper ovpn-up ov
 
 echo '##### certificate only (no user name), TCP, two remotes: the first refuses, the second by name; tls-auth'
 # a second server as many own and company servers are set up; the name resolves in the main network (/etc/hosts)
@@ -196,13 +200,30 @@ ss -Hltn sport = :1195 | grep -q . || { echo "SERVER2 NOT LISTENING"; tail -n 30
     done
 } >/etc/nslanes/tunnels/ovcert.ovpn
 chmod 600 /etc/nslanes/tunnels/ovcert.ovpn
-T 'nslanes ovcert sh -c "ip -br addr; ip route; curl -s -m 5 -o /dev/null -w \"%{http_code}\n\" http://10.97.0.1:8000/"'
+expect_T 'certificate, TCP, second remote, tls-auth' 'ov-ovcert .*10\.97\.0\.[0-9]+/24.*200.*rc=0' 'nslanes ovcert sh -c "ip -br addr; ip route; curl -s -m 5 -o /dev/null -w \"%{http_code}\n\" http://10.97.0.1:8000/"'
 r journalctl -b --no-pager -o cat -u nslanes@ovcert -g 'TCP|refused|Peer Connection Initiated|Initialization Sequence|nslanes:'
 T 'sudo -n /usr/local/libexec/nslanes-helper stop ovcert'
-r systemctl is-active nslanes@ovcert
+expect 'stop ovcert' 'inactive' -- systemctl is-active nslanes@ovcert
 
-T 'nslanes --proxy ov off'
-r systemctl --failed --no-legend
+echo '##### tls-crypt-v2: a key of its own for every client'
+env -u NOTIFY_SOCKET timeout 20 openvpn-testserver --genkey tls-crypt-v2-server /root/pki/tc2s.key
+env -u NOTIFY_SOCKET timeout 20 openvpn-testserver --tls-crypt-v2 /root/pki/tc2s.key --genkey tls-crypt-v2-client /root/pki/tc2c.key
+sed -e 's/^port .*/port 1196/; s/^proto .*/proto udp/; s/^dev .*/dev tunsrv3/; s/^server .*/server 10.96.0.0 255.255.255.0/' \
+    -e 's|^tls-auth .*|tls-crypt-v2 /root/pki/tc2s.key|' /root/pki/server2.conf >/root/pki/server3.conf
+env -u NOTIFY_SOCKET timeout 30 openvpn-testserver --config /root/pki/server3.conf --daemon --log /root/server3.log </dev/null
+sleep 2
+{
+    printf 'client\ndev tun\nproto udp\nremote 127.0.0.1 1196\nremote-cert-tls server\nverb 3\n'
+    for b in ca:ca.crt cert:client.crt key:client.key tls-crypt-v2:tc2c.key; do
+        printf '<%s>\n' "${b%%:*}"; cat "/root/pki/${b#*:}"; printf '</%s>\n' "${b%%:*}"
+    done
+} >/etc/nslanes/tunnels/ovtc2.ovpn
+chmod 600 /etc/nslanes/tunnels/ovtc2.ovpn
+expect_T 'tls-crypt-v2' 'ov-ovtc2 .*10\.96\.0\.[0-9]+/24.*200.*rc=0' 'nslanes ovtc2 sh -c "ip -br addr; curl -s -m 5 -o /dev/null -w \"%{http_code}\n\" http://10.96.0.1:8000/"'
+T 'sudo -n /usr/local/libexec/nslanes-helper stop ovtc2'
+
+expect_T 'proxy off' 'is off.*rc=0' 'nslanes --proxy ov off'
+failed_units nslanes@ovbad.service
 r journalctl -b --no-pager -o cat -p warning -u 'nslanes*'
 denials
 end_test

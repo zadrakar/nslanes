@@ -11,6 +11,69 @@ T() {
         -o LogLevel=ERROR tester@127.0.0.1 "bash -lc $(printf '%q' "$1")"
     echo "[rc=$?]"
 }
+
+# --- verdicts: PASS, FAIL or WARN after the output, counted for end_test ---
+passed=0 warned=0 failed_checks=()
+verdict() {    # verdict PASS|FAIL|WARN NAME [TEXT]
+    case $1 in
+        PASS) passed=$(( passed + 1 )) ;;
+        WARN) warned=$(( warned + 1 )) ;;
+        FAIL) failed_checks+=("$2") ;;
+    esac
+    echo "$1 $2${3:+ ($3)}"
+}
+# judge BAD NAME PATTERN OUTPUT – the output (with [rc=N] at its end) must match the extended regular expression
+# PATTERN, or must not when it starts with "!"; a dot matches the end of a line too
+judge() {
+    local re=${3#!} hit=0
+    [[ ! $4 =~ $re ]] || hit=1
+    if [[ $3 == '!'* ]]; then hit=$(( 1 - hit )); fi
+    if (( hit )); then verdict PASS "$2"; else verdict "$1" "$2" "expected $3"; fi
+}
+# expect NAME PATTERN -- COMMAND… – like r, then the verdict; expect_T NAME PATTERN COMMAND – like T.
+# soft_…: only a warning, for what depends on the internet.
+_expect() {
+    local bad=$1 name=$2 pattern=$3 out; shift 3
+    [[ $1 != -- ]] || shift
+    out=$("$@" 2>&1)
+    printf '%s\n' "$out"
+    judge "$bad" "$name" "$pattern" "${out#*$'\n'}"    # without the line with the command
+}
+expect()        { local n=$1 p=$2; shift 3; _expect FAIL "$n" "$p" -- r "$@"; }
+soft_expect()   { local n=$1 p=$2; shift 3; _expect WARN "$n" "$p" -- r "$@"; }
+expect_T()      { _expect FAIL "$1" "$2" -- T "$3"; }
+soft_expect_T() { _expect WARN "$1" "$2" -- T "$3"; }
+# expect_family NAME PATTERN COMMAND – with -4/-6: PATTERN where the self-test passed, otherwise the refusal
+families=
+expect_family() {
+    [[ -n $families ]] || families=$(/usr/local/libexec/nslanes-helper selftest)
+    if [[ $families == *'-4: ok'*'-6: ok'* ]]; then expect_T "$@"
+    else expect_T "$1 (refused: no -4/-6 here)" 'are not available on this system' "$3"; fi
+}
+# check NAME COMMAND… – PASS when the command succeeds; its status is passed on
+check() {
+    local name=$1; shift
+    if "$@" >/dev/null 2>&1; then verdict PASS "$name"; else verdict FAIL "$name"; return 1; fi
+}
+# wait_for SECONDS COMMAND… – until the command succeeds; says how long it took
+wait_for() {
+    local max=$1 start=$SECONDS; shift
+    until "$@" >/dev/null 2>&1; do
+        (( SECONDS - start < max )) || { echo "not within ${max}s: $*"; return 1; }
+        sleep 0.5
+    done
+    echo "after $(( SECONDS - start ))s: $*"
+}
+# failed_units ALLOWED… – only these tunnels may have failed
+failed_units() {
+    local u bad=()
+    r systemctl --failed --no-legend
+    for u in $(systemctl --failed --no-legend --plain | grep '^nslanes' | awk '{ print $1 }'); do
+        [[ " $* " == *" $u "* ]] || bad+=("$u")
+    done
+    if (( ${#bad[@]} )); then verdict FAIL "failed units" "not expected: ${bad[*]}"; else verdict PASS "failed units"; fi
+}
+
 # add_tester – the test user, who logs in with a key over ssh
 add_tester() {
     useradd -m -s /bin/bash tester
@@ -33,8 +96,13 @@ build_microsocks() {
         echo "microsocks $microsocks_version built from source"
 }
 
-# pkgs NAME… – install packages; the names are Debian's, translated where a distribution differs
+# pkgs NAME… – install packages (a second try after a while: mirrors); the names are Debian's, translated where a
+# distribution differs
 pkgs() {
+    install_pkgs "$@" || { echo "packages: again in 20 s"; sleep 20; install_pkgs "$@"; } ||
+        verdict FAIL "packages installed"
+}
+install_pkgs() {
     local p rc out=() build='' cc=()
     command -v apt-get >/dev/null && apt-get -qq update >/dev/null    # the lists first: names are looked up
     for p; do
@@ -63,7 +131,8 @@ pkgs() {
         echo "no known package manager"; rc=1
     fi
     echo "packages rc=$rc"
-    [[ -z $build ]] || build_microsocks || echo "MICROSOCKS NOT BUILT"
+    [[ -z $build ]] || command -v microsocks >/dev/null || build_microsocks || { echo "MICROSOCKS NOT BUILT"; rc=1; }
+    return "$rc"
 }
 
 # pkgver NAME – the installed version
@@ -87,15 +156,32 @@ selinux_info() {
     umount /mnt/root
 }
 
-# the last line: the pipe to the serial port gets a moment (systemd ends it with the test)
-end_test() { echo "=== NSLANES-TEST END"; sleep 2; }
+# the result for vmtest.sh, and the last line: the pipe to the serial port gets a moment (systemd ends it with the test)
+end_test() {
+    local n
+    for n in "${failed_checks[@]}"; do echo "failed: $n"; done
+    echo "=== NSLANES-TEST RESULT pass=$passed fail=${#failed_checks[@]} warn=$warned"
+    echo "=== NSLANES-TEST END"
+    sleep 2
+}
 
 # the system's security modules and what they denied (SELinux: kernel log or auditd's; AppArmor: kernel log)
 denials() {
-    local se=''
+    local se='' list
     ! command -v getenforce >/dev/null || se="; SELinux $(getenforce)"
     echo "--- security modules: $(cat /sys/kernel/security/lsm 2>/dev/null)$se"
-    { journalctl -b -k --no-pager -o cat -g 'avc: +denied|apparmor="DENIED"' 2>/dev/null
-      grep -h 'avc: *denied' /var/log/audit/audit.log 2>/dev/null
-    } | sed -E 's/audit\([0-9.:]+\): //; s/ (pid|ino|ses|auid)=[0-9]+//g' | sort | uniq -c | sort -rn | head -40
+    list=$({ journalctl -b -k --no-pager -o cat -g 'avc: +denied|apparmor="DENIED"' 2>/dev/null
+             grep -h 'avc: *denied' /var/log/audit/audit.log 2>/dev/null
+           } | sed -E 's/audit\([0-9.:]+\): //; s/ (pid|ino|ses|auid)=[0-9]+//g' | sort | uniq -c | sort -rn | head -40)
+    if [[ -z $list ]]; then
+        verdict PASS "nothing denied"
+    else
+        echo "$list"
+        # what the distribution's own services are denied is not ours
+        if [[ $list =~ (nslanes|wireguard|openvpn|dhcpcd|microsocks|socket-proxyd|comm=\"(ip|wg|nft|bash|sh|setpriv|mount)\") ]]; then
+            verdict FAIL "nothing denied"
+        else
+            verdict WARN "nothing denied" "not nslanes'"
+        fi
+    fi
 }

@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: MIT
 #
-#   make check                      shellcheck, syntax checks, systemd-analyze verify
+#   make check                      shellcheck, syntax checks, the manual page, systemd-analyze verify
 #   sudo make install               install to /usr/local, create the group nslanes, reload systemd
 #   sudo make uninstall             remove the installed files (keeps /etc/nslanes, proxy ports, enablement)
 #   make check-installed            exit 1 when an installed file differs from this tree
 #   make DESTDIR=… install-files    copy only (packaging)
+#   make release-check VERSION=X.Y.Z   is everything ready for the tag vX.Y.Z (README, Releasing)
 
 PREFIX     ?= /usr/local
 BINDIR     ?= $(PREFIX)/bin
 LIBEXECDIR ?= $(PREFIX)/libexec
 DATADIR    ?= $(PREFIX)/share
+MANDIR     ?= $(DATADIR)/man
 ifeq ($(PREFIX),/usr)
 SYSTEMDUNITDIR ?= /usr/lib/systemd/system
 SYSUSERSDIR    ?= /usr/lib/sysusers.d
@@ -32,17 +34,21 @@ HELPER := $(LIBEXECDIR)/nslanes-helper
 SHELLCHECK ?= shellcheck
 SUBST   = sed -e 's|@VERSION@|$(VERSION)|g' -e 's|@LIBEXECDIR@|$(LIBEXECDIR)|g' -e 's|@HELPER@|$(HELPER)|g'
 
+# put SOURCE FILE MODE – install a file with the substitutions, always as a new file: a running bash script reads
+# its file as it goes and must keep the old one (install does the same for the others)
+put = $(SUBST) $(1) >$(DESTDIR)$(2).tmp && chmod $(3) $(DESTDIR)$(2).tmp && mv -f $(DESTDIR)$(2).tmp $(DESTDIR)$(2)
+
 # Installed files (without DESTDIR), for uninstall and check-installed
 FILES = $(BINDIR)/nslanes $(HELPER) \
 	$(SYSTEMDUNITDIR)/nslanes@.service $(SYSTEMDUNITDIR)/nslanes-proxy@.socket \
 	$(SYSTEMDUNITDIR)/nslanes-proxy@.service $(SUDOERSDIR)/50-nslanes \
 	$(SYSUSERSDIR)/nslanes.conf $(TMPFILESDIR)/nslanes.conf \
-	$(ZSHCOMPDIR)/_nslanes $(BASHCOMPDIR)/nslanes
+	$(MANDIR)/man1/nslanes.1 $(ZSHCOMPDIR)/_nslanes $(BASHCOMPDIR)/nslanes
 
-SCRIPTS = nslanes nslanes-helper completions/nslanes.bash
+SCRIPTS = nslanes nslanes-helper completions/nslanes.bash $(wildcard tools/*)
 TESTS = $(wildcard tests/vm/*.sh)
 
-.PHONY: all version install-files install uninstall check-installed check
+.PHONY: all version install-files install uninstall check-installed check check-man release-check
 
 all:
 	@echo "nothing to build: make check, sudo make install, sudo make uninstall, make check-installed"
@@ -53,21 +59,24 @@ version:
 
 install-files: version
 	install -d -m 0755 $(DESTDIR)$(BINDIR) $(DESTDIR)$(LIBEXECDIR) $(DESTDIR)$(SYSTEMDUNITDIR) \
-		$(DESTDIR)$(SYSUSERSDIR) $(DESTDIR)$(TMPFILESDIR) $(DESTDIR)$(ZSHCOMPDIR) $(DESTDIR)$(BASHCOMPDIR)
+		$(DESTDIR)$(SYSUSERSDIR) $(DESTDIR)$(TMPFILESDIR) $(DESTDIR)$(ZSHCOMPDIR) $(DESTDIR)$(BASHCOMPDIR) \
+		$(DESTDIR)$(MANDIR)/man1
 	@# an existing sudoers.d keeps its permissions
 	[ -d $(DESTDIR)$(SUDOERSDIR) ] || install -d -m 0750 $(DESTDIR)$(SUDOERSDIR)
 	install -d -m 0755 $(DESTDIR)/etc/nslanes
 	install -d -m 0700 $(DESTDIR)/etc/nslanes/tunnels
-	$(SUBST) nslanes >$(DESTDIR)$(BINDIR)/nslanes && chmod 0755 $(DESTDIR)$(BINDIR)/nslanes
-	$(SUBST) nslanes-helper >$(DESTDIR)$(HELPER) && chmod 0755 $(DESTDIR)$(HELPER)
-	$(SUBST) units/nslanes@.service.in >$(DESTDIR)$(SYSTEMDUNITDIR)/nslanes@.service
-	$(SUBST) units/nslanes-proxy@.service.in >$(DESTDIR)$(SYSTEMDUNITDIR)/nslanes-proxy@.service
+	$(call put,nslanes,$(BINDIR)/nslanes,0755)
+	$(call put,nslanes-helper,$(HELPER),0755)
+	$(call put,units/nslanes@.service.in,$(SYSTEMDUNITDIR)/nslanes@.service,0644)
+	$(call put,units/nslanes-proxy@.service.in,$(SYSTEMDUNITDIR)/nslanes-proxy@.service,0644)
 	install -m 0644 units/nslanes-proxy@.socket $(DESTDIR)$(SYSTEMDUNITDIR)/
-	chmod 0644 $(DESTDIR)$(SYSTEMDUNITDIR)/nslanes@.service $(DESTDIR)$(SYSTEMDUNITDIR)/nslanes-proxy@.service
 	install -m 0644 nslanes.sysusers $(DESTDIR)$(SYSUSERSDIR)/nslanes.conf
 	install -m 0644 nslanes.tmpfiles $(DESTDIR)$(TMPFILESDIR)/nslanes.conf
 	install -m 0644 completions/_nslanes $(DESTDIR)$(ZSHCOMPDIR)/_nslanes
 	install -m 0644 completions/nslanes.bash $(DESTDIR)$(BASHCOMPDIR)/nslanes
+	VERSION=$(VERSION) tools/mkman >$(DESTDIR)$(MANDIR)/man1/nslanes.1.tmp
+	chmod 0644 $(DESTDIR)$(MANDIR)/man1/nslanes.1.tmp
+	mv -f $(DESTDIR)$(MANDIR)/man1/nslanes.1.tmp $(DESTDIR)$(MANDIR)/man1/nslanes.1
 	@# the sudoers file is checked before it takes effect: a broken one would lock sudo
 	$(SUBST) nslanes.sudoers.in >$(DESTDIR)$(SUDOERSDIR)/.50-nslanes.tmp
 	chmod 0440 $(DESTDIR)$(SUDOERSDIR)/.50-nslanes.tmp
@@ -107,7 +116,23 @@ check-installed:
 		elif ! cmp -s "$$tmp$$f" "$$f"; then echo "differs: $$f"; rc=1; fi; \
 	done; exit $$rc
 
-check:
+# the manual page: mandoc's linter, or groff's warnings (groff exits with 0 even after them)
+check-man: version
+	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
+	VERSION=$(VERSION) tools/mkman >$$tmp/nslanes.1 && \
+	if command -v mandoc >/dev/null; then mandoc -T lint -W warning $$tmp/nslanes.1; \
+	else out=$$(groff -man -ww -z $$tmp/nslanes.1 2>&1); [ -z "$$out" ] || { echo "$$out" >&2; exit 1; }; fi && \
+	echo "manual page ok"
+
+release-check: version
+	@[ -z "$$(git status --porcelain)" ] || { echo "the working tree is not clean" >&2; exit 1; }
+	@! git rev-parse -q --verify "refs/tags/v$(VERSION)" >/dev/null || { echo "the tag v$(VERSION) exists already" >&2; exit 1; }
+	@tools/changelog-section "$(VERSION)" >/dev/null
+	$(MAKE) --no-print-directory check
+	@echo "ready: push this commit, run the VM tests and the hardware on it, then tag it v$(VERSION)"
+
+check: check-man
+	tools/check-options
 	$(SHELLCHECK) -x $(SCRIPTS) $(TESTS)
 	for f in $(SCRIPTS) $(TESTS); do bash -n $$f || exit 1; done
 	zsh -n completions/_nslanes

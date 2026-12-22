@@ -2,6 +2,7 @@
 # vmtest.sh NAME IMAGE TEST – boot a throwaway overlay of the cloud image IMAGE with a cloud-init seed that installs
 # the current working tree of this repository (uncommitted changes too) and runs TEST (test-wg.sh, test-ovpn.sh,
 # test-link.sh); what it prints goes to $NSLANES_VM_DIR/NAME.log. The overlay and seed live in $TMPDIR.
+# Exit status: 0 every check passed, 1 some failed, 2 the test did not finish.
 # VMTEST_QEMU_EXTRA: more qemu options, e.g. further network cards (run.sh link adds them); @NAME@ in it becomes
 # NAME (files per VM).
 set -euo pipefail
@@ -41,9 +42,13 @@ timeout 900 qemu-system-x86_64 -enable-kvm -cpu host -m 2048 -smp 2 -nographic -
   -nic user,model=virtio-net-pci $extra -monitor none -serial file:"$w/console.log" -serial file:"$w/test.log" \
   -display none >/dev/null 2>&1 || echo "$name: qemu rc=$?"
 tr -d '\r' <"$w/test.log" >"$out/$name.log"
-if grep -q '^=== NSLANES-TEST END' "$out/$name.log"; then
+result=$(sed -n 's/^=== NSLANES-TEST RESULT //p' "$out/$name.log")
+if [[ -n $result ]]; then
     rm -rf "$w"
-    echo "$name: done, $out/$name.log"
+    echo "$name: $result – $out/$name.log"
+    grep -E '^(FAIL|WARN) ' "$out/$name.log" | sed "s/^/$name:   /" || true
+    [[ $result == *' fail=0 '* ]] || exit 1
 else
     echo "$name: did not finish – $out/$name.log, the VM's console in $w/console.log"
+    exit 2
 fi

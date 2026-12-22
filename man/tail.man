@@ -1,0 +1,18 @@
+.SH SEE ALSO
+.BR ip\-netns (8),
+.BR wg (8),
+.BR wg\-quick (8),
+.BR openvpn (8),
+.BR dhcpcd (8),
+.BR systemd\-socket\-proxyd (8)
+.PP
+The README, with how it works, the security notes and the limits:
+https://github.com/zadrakar/nslanes
+.SH BUGS
+https://github.com/zadrakar/nslanes/issues
+.PP
+Vulnerabilities privately, see SECURITY.md there.
+.SH AUTHOR
+Karel Zadražil
+.SH LICENSE
+MIT

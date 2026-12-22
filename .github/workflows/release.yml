@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+# The release page of a tag, from its section in CHANGELOG.md. A tag without a dated section fails here at once.
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/changelog-section "${GITHUB_REF_NAME#v}" >"$RUNNER_TEMP/notes.md"
+      - run: >-
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "nslanes ${GITHUB_REF_NAME#v}"
+          --notes-file "$RUNNER_TEMP/notes.md"
+        env:
+          GH_TOKEN: ${{ github.token }}
