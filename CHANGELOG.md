@@ -6,7 +6,7 @@ something from you or behaves differently.
 
 ## [Unreleased]
 
-## [0.3.0] – unreleased
+## [0.3.0] – 2026-12-22
 
 ### Upgrade notes
 
@@ -24,7 +24,7 @@ something from you or behaves differently.
 - Shared network ports (`SHARE=yes`, `nslanes --port TUNNEL keep|share`): the main network uses the port while no
   tunnel has it.
 - Menu: column headings; VPN tunnels first and network ports after them, each in its own colour.
-- A manual page, `man nslanes`.
+- A manual page, `man nslanes`, and a page for tldr clients (`docs/tldr.md`).
 - This changelog, and a release page for every version.
 - Tested on six distributions: Arch, Debian 13, Fedora 45, openSUSE Tumbleweed, Ubuntu 24.04 and 22.04 – with
   SELinux and AppArmor.
