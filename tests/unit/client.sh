@@ -56,7 +56,14 @@ environment=(A=1)
 inside /usr/bin/env -0 >"$t/out"; same 'nothing that was not there' "$t/out"
 
 # a command with = in its path or name is a command, not one more variable
-mkdir "$t/bin=1" && cp /usr/bin/env "$t/bin=1/a=b"
+mkdir "$t/bin=1"
+# not a copy of env: where all coreutils are one program, it goes by its name. Nor a shell script: it would change them
+cat >"$t/bin=1/a=b" <<'EOF'
+#!/usr/bin/python3
+import sys
+sys.stdout.buffer.write(open("/proc/self/environ", "rb").read())
+EOF
+chmod +x "$t/bin=1/a=b"
 environment=("${all[@]}")
 inside "$t/bin=1/a=b" -0 >"$t/out"; same 'a command with = in its path' "$t/out"
 environment=("PATH=$t/bin=1:/usr/bin:/bin" A=1)
