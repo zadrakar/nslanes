@@ -82,7 +82,7 @@ uptime_now() { read -r up_now _ </proc/uptime; up_now=${up_now%.*}; }
 
 # --- settings ------------------------------------------------------------------------------------------------
 # /etc/nslanes/nslanes.conf: KEY=value lines, read (never sourced); unknown keys are ignored.
-exclusive=() port_base=1081
+exclusive=() port_base=1081 settings_bad=''
 read_settings() {
     local line key value
     [[ -r $settings_file ]] || return 0
@@ -829,7 +829,7 @@ ovpn_sanitise() {
         line=${line%$'\r'}
         line=${line//$'\t'/ }
         if [[ -n $tag ]]; then                          # inside a block, up to its end tag
-            if [[ $line =~ ^\ *\</([a-z0-9-]+)\>\ *$ && ${BASH_REMATCH[1]} == "$tag" ]]; then
+            if [[ $line =~ ^\ *\</([a-z0-9-]+)\> && ${BASH_REMATCH[1]} == "$tag" ]]; then    # OpenVPN ignores what follows
                 [[ -n $skip || -n $had || $tag == pkcs12 ]] || die "$conf:$n: no PEM data (-----BEGIN …) in <$tag>"
                 [[ -n $skip ]] || emit "</$tag>"
                 tag='' skip='' pem=''
@@ -850,7 +850,7 @@ ovpn_sanitise() {
         fi
         line=${line#"${line%%[! ]*}"}                   # leading white space
         [[ -z $line || $line == [\#\;]* ]] && continue
-        if [[ $line =~ ^\<([a-z0-9-]+)\>\ *$ ]]; then
+        if [[ $line =~ ^\<([a-z0-9-]+)\>(\ +[#\;].*|\ *)$ ]]; then
             tag=${BASH_REMATCH[1]}
             if [[ -n ${ovpn_blocks[$tag]:-} ]]; then
                 had=''
@@ -861,6 +861,8 @@ ovpn_sanitise() {
             fi
             continue
         fi
+        # never go on: what follows may be a key or a password, not directives
+        [[ ! $line =~ ^[\"\']?\< ]] || die "$conf:$n: starts with < but is not the beginning of a block – not taken"
         if [[ $line =~ ^(--)?([a-z0-9-]+)(\ +(.*))?$ ]]; then
             word=${BASH_REMATCH[2]} rest=${BASH_REMATCH[4]:-}
         else
@@ -900,7 +902,8 @@ ovpn_sanitise() {
                     emit "$word${rest:+ $rest}"
                 elif [[ -z ${seen[$word]:-} ]]; then
                     seen[$word]=1
-                    dropped+=("$word")
+                    # the name of a directive only: anything else could be a secret in the wrong place
+                    if [[ $word =~ ^[a-z0-9-]{1,40}$ ]]; then dropped+=("$word"); else dropped+=("line $n"); fi
                 fi
                 ;;
         esac
@@ -1571,7 +1574,7 @@ nscd_prepare() {
 # shellcheck disable=SC2016    # expanded by sh
 hide_sh='mount -t tmpfs -o mode=0755,size=4k,ro,nosuid,nodev,noexec nslanes /run/nscd &&
     { [ -z "$1" ] || mount --bind "$1" /etc/resolv.conf; } ||
-    { echo "nslanes: cannot prepare the files of the tunnel (mount failed)" >&2; exit 125; }
+    { echo "nslanes: cannot prepare the files of the tunnel (mount failed)" >&2; [ -z "$1" ] || rm -f "$1"; exit 125; }
     (setsid nsenter --net=/proc/1/ns/net sh -c "$2" "$0" "$$" "$1" </dev/null >/dev/null 2>&1 &)
     shift 2
     exec "$@"'
@@ -1579,19 +1582,28 @@ hide_sh='mount -t tmpfs -o mode=0755,size=4k,ro,nosuid,nodev,noexec nslanes /run
 # as a new file and rename it), the kernel drops what is mounted over the old one, in every mount namespace. A running
 # program would then see the main network's resolv.conf (its names stop resolving) or nsswitch.conf (names asked outside
 # the tunnel). So as long as the program lives, whatever is gone is mounted again. As root in the mount namespace made
-# for the program, which the program cannot change (one it makes itself is another one); not a child of the program,
+# for the program, which the program cannot change (one it makes itself is another one), and once the program has ended,
+# as long as others it started live on there (a launcher that leaves its program behind); not a child of the program,
 # which may wait for all of its children, and in the main network, so that it does not count as a program in the tunnel.
 # shellcheck disable=SC2016    # expanded by sh
 keep_sh='pid=$1 resolv=$2
     cd /
-    while sleep 2 && [ -d "/proc/$pid" ] && [ -e "/etc/netns/$0/resolv.conf" ]; do    # until either is gone
+    mnt=$(readlink /proc/self/ns/mnt) net=$(readlink /proc/self/ns/net)
+    left() {    # does anybody but this keeper, which is in the main network, live in this mount namespace
+        for p in $(find /proc/[0-9]*/ns/mnt -maxdepth 0 -lname "mnt:*${mnt#mnt:?}" -printf "%h\n" 2>/dev/null); do
+            n=$(readlink "$p/net") && [ "$n" != "$net" ] && return 0
+        done
+        return 1
+    }
+    while sleep 2 && { [ -d "/proc/$pid" ] || left; } && [ -e "/etc/netns/$0/resolv.conf" ]; do    # until either is gone
         for f in /etc/netns/"$0"/*; do
             to=/etc/${f##*/}
             [ -z "$resolv" ] || [ "$to" != /etc/resolv.conf ] || f=$resolv
             [ ! -e "$f" ] || [ ! -e "$to" ] || [ "$f" -ef "$to" ] || mount --bind "$f" "$to"
         done
         [ ! -S /run/nscd/socket ] || mount -t tmpfs -o mode=0755,size=4k,ro,nosuid,nodev,noexec nslanes /run/nscd
-    done'
+    done
+    [ -z "$resolv" ] || rm -f "$resolv"'
 
 # --- -4 / -6 -------------------------------------------------------------------------------------------------
 # seccomp_filter 4|6 – classic BPF for setpriv --seccomp-filter: socket() of the other family fails with
@@ -1665,7 +1677,7 @@ family_selftest() {
     echo "${out:-no result}"
 }
 
-# family_status 4|6 – "ok" or the reason; cached for the boot, recomputed when the helper, the kernel or
+# family_status 4|6 – "ok" or the reason; when both work cached for the boot, recomputed when the helper, the kernel or
 # util-linux change
 family_status() {
     local cache=$run_dir/family-selftest key line tmp
@@ -1677,9 +1689,14 @@ family_status() {
     prepare_run_dir
     tmp=$(mktemp "$tmp_dir/family.XXXXXX")    # two of them may run at once
     { echo "$key"; echo "4 $(family_selftest 4)"; echo "6 $(family_selftest 6)"; } >"$tmp"
-    chmod 0644 "$tmp"
-    mv -f "$tmp" "$cache"
-    sed -n "s/^$1 //p" "$cache"
+    sed -n "s/^$1 //p" "$tmp"
+    # only a success is kept: a failure may come from the limits (ulimit) of the one who asked
+    if [[ $(grep -c '^[46] ok$' "$tmp") == 2 ]]; then
+        chmod 0644 "$tmp"
+        mv -f "$tmp" "$cache"
+    else
+        rm -f "$tmp"
+    fi
 }
 
 # --- SOCKS5 proxy --------------------------------------------------------------------------------------------
@@ -1762,7 +1779,9 @@ proxy_serve() {
     local hide=(sh -c "$hide_sh" "$name" '' "$keep_sh")
     nscd_prepare
     proxyd_bin=$(proxyd) || die "systemd-socket-proxyd is not installed"
-    if [[ -e $paused_dir/$name ]]; then
+    if [[ -n $settings_bad ]]; then
+        warn "the settings have an error – closing connections"    # which one has been said
+    elif [[ -e $paused_dir/$name ]]; then
         warn "the proxy is paused (the tunnel was stopped; nslanes start resumes it) – closing connections"
     elif ! command -v microsocks >/dev/null; then
         warn "microsocks is not installed – closing connections"
@@ -1865,6 +1884,7 @@ run_cmd() {
     # Ctrl+C and friends belong to the program; the helper only waits for it to end and cleans up
     trap ':' INT TERM HUP
     nscd_prepare
+    [[ -z $resolv ]] || files=("${files[0]}")    # the keeper removes the other one, when nobody needs it any more
     ip netns exec "$name" sh -c "$hide_sh" "$name" "$resolv" "$keep_sh" \
         setpriv --reuid="$uid" --regid="$gid" --init-groups --reset-env "${limit[@]}" -- "$@" || rc=$?
     exit "$rc"
@@ -1886,7 +1906,8 @@ cmd=${1:-}
 case $cmd in
     up|down|ovpn-up|link-hook|list|selftest|--version) ;;
     # the watcher too: without the settings it only does not know the exclusive group, whose lock it would take
-    reap|reap-start) if (read_settings); then read_settings; fi ;;
+    # and the proxy: ended at once, systemd would start it over and over and at last give up its port
+    reap|reap-start|proxy) if (read_settings); then read_settings; else settings_bad=1; fi ;;
     *) read_settings ;;
 esac
 case $cmd in
@@ -1913,10 +1934,12 @@ case $cmd in
         case $cmd in
             start)
                 bring_up "$1" || die "$err"
+                # whatever happens from here on: an on-demand tunnel is watched
+                tunnel=$1
+                trap 'start_reaper "$tunnel"' EXIT
                 proxy_resume "$1"
-                ! proxy_enabled "$1" || systemctl start "$socket"
+                ! proxy_enabled "$1" || systemctl start "$socket" || warn "$1 is up, but its proxy did not start"
                 unlock
-                start_reaper "$1"
                 ;;
             # the proxy pauses too, otherwise its next connection would bring the tunnel straight back up
             stop)
@@ -1927,7 +1950,7 @@ case $cmd in
                 bring_up "$1" permanent || die "$err"
                 proxy_resume "$1"
                 systemctl enable -q "$unit"
-                ! proxy_enabled "$1" || systemctl start "$socket"
+                ! proxy_enabled "$1" || systemctl start "$socket" || warn "$1 is up, but its proxy did not start"
                 ;;
             disable)
                 systemctl disable -q "$unit"

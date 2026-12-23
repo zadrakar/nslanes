@@ -157,8 +157,8 @@ nslanes warp curl -s https://www.cloudflare.com/cdn-cgi/trace    # check: warp=o
   in such a program or shell. It is a preference, not a barrier: `io_uring` or 32-bit system calls get around
   it (they still go only through the tunnel).
   It needs x86_64 or aarch64, util-linux ≥ 2.40 (`setpriv --seccomp-filter`), seccomp in the kernel, and
-  permission to bind-mount over `/etc/resolv.conf` in the namespace. The helper tests all that once per boot
-  in a throwaway namespace; where it fails, `-4`/`-6` are refused with the reason and everything else works.
+  permission to bind-mount over `/etc/resolv.conf` in the namespace. The helper tests all that in a
+  throwaway namespace (a success counts until the next boot); where it fails, `-4`/`-6` are refused with the reason and everything else works.
 - Started without a terminal (a launcher, a panel), errors show up as notifications.
 
 ## Proxy
@@ -408,9 +408,9 @@ Report vulnerabilities privately – see [SECURITY.md](SECURITY.md).
   runs – NetworkManager and systemd-resolved do that when the network changes, a package upgrade may – the kernel drops
   the tunnel's version from that program's view. nslanes puts it back within about 2 seconds; until then names may not
   resolve, or (a replaced `nsswitch.conf` with `resolve` or `mdns`) be asked outside the tunnel. The same holds for nscd's
-  socket when `/run/nscd` itself is removed and created again. Programs that have left the one started with
-  `nslanes TUNNEL …` and live on in the background are no longer looked after once that one ends, nor is a mount
-  namespace a program makes itself (sandboxes).
+  socket when `/run/nscd` itself is removed and created again. It does not do so in a mount namespace a program makes
+  itself (sandboxes), nor once the tunnel has gone down: a program that lives on then has no network, but names may be
+  asked through systemd-resolved outside the tunnel. End such programs (*stop+end* in the menu).
 - Without a terminal on standard error it goes through a pipe: with `2>&1` its lines and those of standard output may
   swap places.
 - Systemd is required; there is no rootless mode.

@@ -71,6 +71,13 @@ refuses 'a block without PEM data' "$base${nl}<ca>${nl}QUJD${nl}</ca>" 'no PEM d
 takes 'pkcs12 is base64 alone' "$base${nl}<pkcs12>${nl}QUJD${nl}</pkcs12>" "<pkcs12>${nl}QUJD${nl}</pkcs12>"
 refuses 'text in pkcs12' "$base${nl}<pkcs12>${nl}up /bin/false${nl}</pkcs12>" 'unexpected content'
 refuses 'text inside a PEM part' "$base${nl}<ca>${nl}-----BEGIN CERTIFICATE-----${nl}up /bin/false${nl}-----END CERTIFICATE-----${nl}</ca>" 'unexpected content'
+takes 'comments after the tags' "$base${nl}<ca> # mine${nl}$pem${nl}</ca> ; end${nl}verb 3" "<ca>${nl}$pem${nl}</ca>${nl}verb 3"
+for d in '<KEY>' '"<key>"' '<key>#x' '<key> x' '<auth-user-pass'; do
+    refuses "$d is no block" "$base${nl}$d${nl}SECRET/1${nl}</key>" 'not the beginning of a block'
+    [[ $msg != *SECRET* ]] || complain "$d: a secret in the message: $msg"
+done
+run "$base${nl}<auth-user-pass> ; login${nl}fakeuser${nl}SECRET/1${nl}</auth-user-pass>${nl}SECRET/2 x"
+[[ $msg != *@(SECRET|fakeuser)* && $msg == *'line 7'* ]] || complain "a secret in the message: $msg"
 refuses 'a block without an end' "$base${nl}<ca>${nl}$pem" 'does not end'
 refuses 'another end tag in a PEM part' "$base${nl}<ca>${nl}-----BEGIN X-----${nl}</cert>${nl}</ca>" 'unexpected content'
 without 'another end tag around it' "$base${nl}<ca>${nl}</cert>${nl}up /bin/false${nl}$pem${nl}</ca>" '/bin/false'

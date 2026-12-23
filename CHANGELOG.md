@@ -34,7 +34,8 @@ something from you or behaves differently.
 - `-4`/`-6` could be refused when two programs asked for the first self-test after boot at the same time.
 - Names of programs could send control characters to the terminal through the overview.
 - Names stopped resolving in a running program when the main network's `resolv.conf` was replaced (another Wi-Fi,
-  NetworkManager or systemd-resolved): the program lost the tunnel's own one. It comes back within about 2 seconds.
+  NetworkManager or systemd-resolved): the program lost the tunnel's own one. It comes back within about 2 seconds, also
+  in programs that live on after the one that started them.
 - With an error in `nslanes.conf` a tunnel that was stopped stayed up, though systemd called it down, and nslanes blamed
   sudo instead of naming the error.
 - Without a terminal (`2>file`, a menu, a script) a program's standard error came only after it had ended, and not at all
@@ -47,9 +48,19 @@ something from you or behaves differently.
 - A refused *permanent* in an exclusive group left the other tunnel no longer permanent.
 - Other files of yours in `/etc/netns/TUNNEL/` were deleted when the tunnel went down.
 - `nslanes --proxy TUNNEL on` from a shell in a tunnel could choose a port that is taken in the main network.
+- `nslanes TUNNEL PROGRAM` ended with 130 after Ctrl+C also when the program went on and ended with a status of its own.
+- Environment variables that are not valid UTF-8 were missing in the program; a program with `=` in its path did not run.
+- `nslanes --proxy` said that no proxy is on when the helper could not be asked.
+- When the proxy could not start with its tunnel (its port taken), an on-demand tunnel stayed up for ever. The menu says now
+  that the proxy did not start.
+- With an error in `nslanes.conf` the proxy was started over and over; now it closes connections.
+- `-4`/`-6` stayed refused until the next boot when the self-test failed once.
 
 ### Security
 
+- OpenVPN: with a comment after the tag of a block (`<key> # mine`), or a tag in capitals, parts of the key, or the user
+  name and password, were written to the journal as directives left out. The comment is accepted now; a line that starts
+  with `<` and does not begin a block is refused.
 - Programs in a tunnel could ask names outside it (systemd-resolved, mdns) after the main network's `nsswitch.conf` had
   been replaced while they ran, for example by a package upgrade: now for about 2 seconds at most.
 - The same with a `hosts:` line in `/etc/nsswitch.conf` that is indented or has a space before the colon.

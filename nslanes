@@ -84,6 +84,9 @@ if [[ ${1:-} == --inside ]]; then
         umask "${BASH_REMATCH[1]}"
         vars=("${vars[@]:1}")
     fi
+    # env would take a command with = in its path for one more variable
+    # shellcheck disable=SC2016    # expanded by the inner bash
+    [[ $1 != *=* || ! -f $1 ]] || set -- /bin/bash -c 'exec "$@"' bash "$@"
     exec env -i "${vars[@]}" "$@"
 fi
 
@@ -333,7 +336,12 @@ read_key() {
 # root actions through the helper; on failure the reason is in $err
 action() {
     local out
-    if out=$(h "$1" "$2" 2>&1); then return 0; fi
+    if out=$(h "$1" "$2" 2>&1); then
+        # done, but not all of it (the proxy did not start)
+        out=${out##*$'\n'}
+        [[ $out != nslanes:* ]] || msgs+=("$Y $(plain "$sign_bad $(printable "${out#nslanes: }")")")
+        return 0
+    fi
     err=${out##*$'\n'}
     err=${err#nslanes: }
     return 1
@@ -671,9 +679,10 @@ ip_desc() {
 
 # nslanes --proxy [TUNNEL on|off]
 proxy_cmd() {
-    local t port st any=
+    local t port st any='' list
     if (( $# == 0 )); then
-        for t in $(list_tunnels); do
+        list=$(list_tunnels)    # its failure ends nslanes
+        for t in $list; do
             read -r port st <<<"$(proxy_state "$t")"
             [[ $port != off ]] || continue
             printf '%-12s socks5://127.0.0.1:%s  %s\n' "$t" "$port" "$st"
@@ -773,12 +782,12 @@ fi
 envfile=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/nslanes-env.XXXXXX")
 errfile=
 trap 'rm -f -- "$envfile" ${errfile:+"$errfile"}' EXIT
-trap 'exit 130' INT
+# no trap for INT: a program may handle Ctrl+C and go on, and its own exit status counts
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 {
     printf 'NSLANES_UMASK=%s\0' "$(umask)"    # the helper runs with 022
-    env -0 | grep -zv '^NSLANES_IP=' || true
+    env -0 | grep -azv '^NSLANES_IP=' || true
     printf 'NSLANES_TUNNEL=%s\0' "$tunnel"
     [[ -z $family ]] || printf 'NSLANES_IP=%s\0' "$family"
 } >"$envfile"

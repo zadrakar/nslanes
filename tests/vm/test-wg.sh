@@ -163,6 +163,7 @@ EOF2
 cp -a --remove-destination "$(readlink -f /etc/nsswitch.conf)" /root/nsswitch.ok
 grep -q '^hosts:.*resolve' /etc/nsswitch.conf || sed -i 's/^hosts:.*/hosts: files resolve dns/' /etc/nsswitch.conf
 T 'setsid nslanes test sh /tmp/files.sh >/tmp/files.log 2>&1 </dev/null & sleep 2'
+T 'nslanes test sh -c "setsid sh /tmp/files.sh >/tmp/files6.log 2>&1 </dev/null &"; sleep 2'
 # shellcheck disable=SC2154    # lib.sh: what the self-test says
 [[ $families != *'-4: ok'* ]] || T 'setsid nslanes -4 test sh /tmp/files.sh >/tmp/files4.log 2>&1 </dev/null & sleep 2'
 T 'curl -s -m 10 -o /dev/null -x socks5h://127.0.0.1:1081 http://10.99.0.1:8000/'
@@ -172,6 +173,7 @@ sleep 4
 expect 'the proxy has its own files again' 'nslanes: DNS.*hosts: files myhostname dns' -- sh -c 'nsenter --mount -t "$(pgrep -x microsocks | head -1)" sh -c "cat /etc/resolv.conf; grep ^hosts /etc/nsswitch.conf"'
 sleep 8
 expect 'a running program has its own files again' 'before resolv=own nsswitch=own.after resolv=own nsswitch=own' -- cat /tmp/files.log
+expect 'also one whose launcher has ended' 'before resolv=own nsswitch=own.after resolv=own nsswitch=own' -- cat /tmp/files6.log
 [[ $families != *'-4: ok'* ]] || expect 'with -4 too' 'before resolv=own nsswitch=own.after resolv=own nsswitch=own' -- cat /tmp/files4.log
 cat /root/nsswitch.ok >/etc/nsswitch.conf
 expect_T 'the keeper is not a child of the program' 'no children' 'nslanes test python3 -c "
@@ -180,7 +182,7 @@ try: os.wait(); print(\"A CHILD\")
 except ChildProcessError: print(\"no children\")"'
 sleep 3
 # one, of the proxy
-expect 'no keeper is left behind' '^1.\[rc' -- sh -c 'ps -eo args | grep -cE "^sh -c pid=.1 resolv="'
+expect 'only the keeper of the proxy is left' '^1.\[rc' -- sh -c 'ps -eo args | grep -cE "^sh -c pid=.1 resolv="'
 
 echo '##### an error in the settings: said as it is, and a tunnel still goes down'
 T 'setsid nslanes wgx sleep 60 >/dev/null 2>&1 </dev/null & sleep 3'
@@ -190,6 +192,12 @@ expect_T 'the overview works' 'wgx +wg +up.*rc=0' 'nslanes'
 r systemctl stop nslanes@wgx
 expect 'stopped, not failed' '^inactive' -- systemctl is-active nslanes@wgx
 expect 'no namespace left' '!(^|[[:space:]])wgx' -- ip netns list
+systemctl stop nslanes-proxy@test.service
+expect_T 'the proxy closes connections' 'rc=[1-9]' 'curl -s -m 10 -o /dev/null -x socks5h://127.0.0.1:1081 http://10.99.0.1:8000/'
+sleep 3
+expect 'and does not start over and over' '^1.\[rc' -- sh -c 'journalctl -q -o cat --since -20s -u nslanes-proxy@test.service | grep -c "settings have an error"'
+expect 'its port is kept' '^active' -- systemctl is-active nslanes-proxy@test.socket
+systemctl stop nslanes-proxy@test.service
 cp -p /root/nslanes.conf.ok /etc/nslanes/nslanes.conf
 pkill -u tester -x sleep
 
