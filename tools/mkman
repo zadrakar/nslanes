@@ -13,9 +13,9 @@ date=$(tools/changelog-section --date "$version" 2>/dev/null) || date=$(git log 
 # descriptions counts them, and everything before it is ASCII.
 page=$({
     echo '@header'
-    sed -n '4,/^set -/{/^set -/d;s/^#//;s/^ //;p}' nslanes
+    sed -n '4,/^set -/{/^set -/d;s/^#//;s/^ //;p}' src/client/00-header.sh
     echo '@link'
-    sed -n '/^# man: link keys$/,/^# man: end$/{/^# man: /d;s/^#//;s/^ //;p}' nslanes-helper
+    sed -n '/^# man: link keys$/,/^# man: end$/{/^# man: /d;s/^#//;s/^ //;p}' src/helper/60-link.sh
     echo '@settings'
     cat nslanes.conf.example
 } | awk -v version="$version" -v date="$date" '

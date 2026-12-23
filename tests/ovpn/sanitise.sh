@@ -8,9 +8,8 @@ cd "$(dirname "$0")/../.." || exit 2
 t=$(mktemp -d) && trap 'rm -rf "$t"' EXIT
 mkdir -p "$t/conf" "$t/run/ovpn"
 # the helper's functions, everything up to its main part
-sed '/^# --- main ---/,$d' nslanes-helper >"$t/helper.sh"
 # shellcheck source=/dev/null
-. "$t/helper.sh"
+for part in src/helper/[0-8]*.sh; do . "$part"; done
 set +e
 conf_dir=$t/conf run_dir=$t/run ovpn_dir=$t/run/ovpn
 prepare_run_dir() { :; }

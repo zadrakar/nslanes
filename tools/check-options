@@ -4,7 +4,7 @@
 # usage block: four lists of the same thing would drift apart otherwise.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-usage=$(sed -n '/^# Usage:$/,/^# Examples:$/p' nslanes)
+usage=$(sed -n '/^# Usage:$/,/^# Examples:$/p' src/client/00-header.sh)
 readme=$(sed -n '/^## Usage$/,/^- \*\*The menu/p' README.md)
 rc=0
 while read -r o; do

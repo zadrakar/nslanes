@@ -71,7 +71,8 @@ fi
 
 keepalive=$2 end=$3 events=$4
 # the watcher itself, as it is in the helper
-eval "$(sed -n '/^declare -A p_conf=/,/^# --- the tunnel itself/p' nslanes-helper)"
+# shellcheck source=/dev/null
+. src/helper/35-watch.sh
 unset EPOCHSECONDS    # from now on an ordinary variable
 boot=1000 mono=0 EPOCHSECONDS=1800000000 net=1 route4=1 loops=0 shown='' conf_dir=/nowhere
 # the peer A: when its session began, its handshake, packets, tries of a handshake; srv: answers, good: its address

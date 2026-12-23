@@ -45,8 +45,13 @@ FILES = $(BINDIR)/nslanes $(HELPER) \
 	$(SYSUSERSDIR)/nslanes.conf $(TMPFILESDIR)/nslanes.conf \
 	$(MANDIR)/man1/nslanes.1 $(ZSHCOMPDIR)/_nslanes $(BASHCOMPDIR)/nslanes
 
-SCRIPTS = nslanes nslanes-helper completions/nslanes.bash $(wildcard tools/*)
+# The two programs are installed as one file each, put together from their parts in the order of the names
+CLIENT_SRC = $(sort $(wildcard src/client/*.sh))
+HELPER_SRC = $(sort $(wildcard src/helper/*.sh))
+SCRIPTS = completions/nslanes.bash $(wildcard tools/*)
 TESTS = $(wildcard tests/vm/*.sh tests/menu/*.sh tests/watch/*.sh tests/ovpn/*.sh)
+
+lint_parts = { echo '\#!/bin/bash'; for f in $(1); do echo ". $$f"; done; } | $(SHELLCHECK) -x -a -
 
 .PHONY: all version install-files install uninstall check-installed check check-man release-check
 
@@ -65,8 +70,8 @@ install-files: version
 	[ -d $(DESTDIR)$(SUDOERSDIR) ] || install -d -m 0750 $(DESTDIR)$(SUDOERSDIR)
 	install -d -m 0755 $(DESTDIR)/etc/nslanes
 	install -d -m 0700 $(DESTDIR)/etc/nslanes/tunnels
-	$(call put,nslanes,$(BINDIR)/nslanes,0755)
-	$(call put,nslanes-helper,$(HELPER),0755)
+	$(call put,$(CLIENT_SRC),$(BINDIR)/nslanes,0755)
+	$(call put,$(HELPER_SRC),$(HELPER),0755)
 	$(call put,units/nslanes@.service.in,$(SYSTEMDUNITDIR)/nslanes@.service,0644)
 	$(call put,units/nslanes-proxy@.service.in,$(SYSTEMDUNITDIR)/nslanes-proxy@.service,0644)
 	install -m 0644 units/nslanes-proxy@.socket $(DESTDIR)$(SYSTEMDUNITDIR)/
@@ -134,7 +139,10 @@ release-check: version
 check: check-man
 	tools/check-options
 	$(SHELLCHECK) -x $(SCRIPTS) $(TESTS)
-	for f in $(SCRIPTS) $(TESTS); do bash -n $$f || exit 1; done
+	@# the parts share variables: checked together, reported with their own names and lines
+	$(call lint_parts,$(CLIENT_SRC))
+	$(call lint_parts,$(HELPER_SRC))
+	for f in $(SCRIPTS) $(TESTS) $(CLIENT_SRC) $(HELPER_SRC); do bash -n $$f || exit 1; done
 	zsh -n completions/_nslanes
 	tests/menu/render.sh
 	tests/watch/sim.sh

@@ -19,7 +19,7 @@ fi
 width=$2 show=$3
 set --
 # shellcheck source=/dev/null
-. ./nslanes
+for part in src/client/[0-8]*.sh; do . "$part"; done
 
 # --- fixtures ---
 esc=$'\e[2J\e]0;x\a'
