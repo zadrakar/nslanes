@@ -404,9 +404,15 @@ Report vulnerabilities privately – see [SECURITY.md](SECURITY.md).
 - When a program hands work to something running outside the tunnel, that work goes outside the tunnel:
   a link opened through `xdg-open` in your main browser, `systemd-run --user`, D-Bus activated services,
   desktop portals – anything reached through a Unix socket, which a network namespace does not separate.
-- nscd's socket is hidden from programs in a tunnel. When the directory `/run/nscd` itself is removed and created again
-  while a program runs (a service with `RuntimeDirectory=nscd` that restarts; nscd's own unit does not do that), that
-  program sees the new socket and its lookups go to the main network's DNS.
+- When a file in `/etc` that a tunnel has its own version of (`resolv.conf`, `nsswitch.conf`) is replaced while a program
+  runs – NetworkManager and systemd-resolved do that when the network changes, a package upgrade may – the kernel drops
+  the tunnel's version from that program's view. nslanes puts it back within about 2 seconds; until then names may not
+  resolve, or (a replaced `nsswitch.conf` with `resolve` or `mdns`) be asked outside the tunnel. The same holds for nscd's
+  socket when `/run/nscd` itself is removed and created again. Programs that have left the one started with
+  `nslanes TUNNEL …` and live on in the background are no longer looked after once that one ends, nor is a mount
+  namespace a program makes itself (sandboxes).
+- Without a terminal on standard error it goes through a pipe: with `2>&1` its lines and those of standard output may
+  swap places.
 - Systemd is required; there is no rootless mode.
 
 ## Debugging

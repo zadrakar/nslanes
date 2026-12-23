@@ -33,9 +33,28 @@ something from you or behaves differently.
 - A tunnel switched to permanent just as the watcher was taking it down for being idle stayed down.
 - `-4`/`-6` could be refused when two programs asked for the first self-test after boot at the same time.
 - Names of programs could send control characters to the terminal through the overview.
+- Names stopped resolving in a running program when the main network's `resolv.conf` was replaced (another Wi-Fi,
+  NetworkManager or systemd-resolved): the program lost the tunnel's own one. It comes back within about 2 seconds.
+- With an error in `nslanes.conf` a tunnel that was stopped stayed up, though systemd called it down, and nslanes blamed
+  sudo instead of naming the error.
+- Without a terminal (`2>file`, a menu, a script) a program's standard error came only after it had ended, and not at all
+  when nslanes was killed. A program's own exit status 125 is passed on there too.
+- OpenVPN: certificates with a readable copy before them (easy-rsa) and a comment after `remote`, `proto` or `verb` were
+  refused.
+- WireGuard: a tunnel whose `AllowedIPs` contain the network of its own `Address` (`10.0.0.2/24`) did not start.
+- A start interrupted with Ctrl+C went on, nothing took that on-demand tunnel down any more, and a second tunnel of the
+  same exclusive group could run beside it.
+- A refused *permanent* in an exclusive group left the other tunnel no longer permanent.
+- Other files of yours in `/etc/netns/TUNNEL/` were deleted when the tunnel went down.
+- `nslanes --proxy TUNNEL on` from a shell in a tunnel could choose a port that is taken in the main network.
 
 ### Security
 
+- Programs in a tunnel could ask names outside it (systemd-resolved, mdns) after the main network's `nsswitch.conf` had
+  been replaced while they ran, for example by a package upgrade: now for about 2 seconds at most.
+- The same with a `hosts:` line in `/etc/nsswitch.conf` that is indented or has a space before the colon.
+- Firefox: the check whether a profile already runs outside the tunnel failed when a symlink leads to the profile; the
+  window could open there.
 - Name lookups in a tunnel no longer leave through nscd (`/run/nscd/socket`) when the machine runs one.
 
 ## [0.3.0] – 2026-12-22

@@ -180,9 +180,11 @@ echo '127.0.0.1 vpn.nslanes.test' >>/etc/hosts
 sleep 3
 ss -Hltn sport = :1195 | grep -q . || { echo "SERVER2 NOT LISTENING"; tail -n 30 /root/server2.log; }
 {
-    printf 'client\ndev tun\nproto tcp-client\nremote 127.0.0.1 1999\nremote vpn.nslanes.test 1195 tcp-client\n'
+    printf 'client\ndev tun\nproto tcp-client\nremote 127.0.0.1 1999   # nobody there\nremote vpn.nslanes.test 1195 tcp-client\n'
     printf 'connect-retry 1\nnobind\nremote-cert-tls server\nkey-direction 1\nverb 3\n'
-    for b in ca:ca.crt cert:client.crt key:client.key tls-auth:tc.key; do
+    # the certificate with its readable copy before it, as easy-rsa writes it
+    openssl x509 -in /root/pki/client.crt -text >/root/pki/client-text.crt
+    for b in ca:ca.crt cert:client-text.crt key:client.key tls-auth:tc.key; do
         printf '<%s>\n' "${b%%:*}"; cat "/root/pki/${b#*:}"; printf '</%s>\n' "${b%%:*}"
     done
 } >/etc/nslanes/tunnels/ovcert.ovpn
@@ -219,10 +221,21 @@ T 'setsid nslanes ovdead true >/dev/null 2>&1 </dev/null & sleep 2'
 expect 'it is still starting' '^activating' -- systemctl is-active nslanes@ovdead
 expect_T 'another tunnel starts meanwhile' 'in time' 'timeout 20 nslanes ovcert true && echo in time'
 r systemctl stop nslanes@ovdead
+
+echo '##### a start interrupted with Ctrl+C: it is taken back, and another tunnel of the exclusive group is alone'
+for n in dead cert; do cp -p /etc/nslanes/tunnels/ov$n.ovpn /etc/nslanes/tunnels/ovx-$n.ovpn; done
+echo 'EXCLUSIVE="ovx"' >>/etc/nslanes/nslanes.conf
+T 'timeout -s INT 4 nslanes ovx-dead true'
+sleep 2
+expect 'the interrupted start is taken back' '^(inactive|failed)' -- systemctl is-active nslanes@ovx-dead
+r systemctl start --no-block nslanes@ovx-dead; sleep 2
+expect 'one that is starting' '^activating' -- systemctl is-active nslanes@ovx-dead
+expect_T 'the other one of the group' 'alone.*rc=0' 'timeout 30 nslanes ovx-cert sh -c "systemctl is-active nslanes@ovx-dead | grep -xE \"inactive|failed\" && echo alone"'
+sed -i '$d' /etc/nslanes/nslanes.conf
 expect_T 'an option after the tunnel' 'goes before the tunnel: nslanes -6 ovcert curl.*rc=1' 'nslanes ovcert -6 curl'
 
 expect_T 'proxy off' 'is off.*rc=0' 'nslanes --proxy ov off'
-failed_units nslanes@ovbad.service nslanes@ovdead.service
+failed_units nslanes@ovbad.service nslanes@ovdead.service nslanes@ovx-dead.service
 r journalctl -b --no-pager -o cat -p warning -u 'nslanes*'
 denials
 end_test

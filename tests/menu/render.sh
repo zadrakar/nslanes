@@ -102,4 +102,6 @@ done
 # more than nine tunnels keep their columns too (checked above: ten); a tunnel with two configurations is wider
 types[down1]=conflict
 common "main menu with a conflict" "$(draw_main)"
+# the terminal cannot be read any more: the menu ends, it does not try again as fast as it can
+[[ $(read_key 2 </dev/null) == q ]] || complain "read_key at the end of its input does not end the menu"
 exit "$bad"

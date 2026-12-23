@@ -151,6 +151,92 @@ T 'curl -s -m 10 -o /dev/null -x socks5h://127.0.0.1:1081 http://10.99.0.1:8000/
 expect 'not for the proxy' '^empty' -- sh -c 'p=$(pgrep -x microsocks | head -1); test -n "$p" && test -z "$(ls -A /proc/$p/root/run/nscd)" && echo empty'
 systemctl stop nscd nscd.socket 2>/dev/null
 
+echo '##### files in /etc replaced while programs run (NetworkManager, resolved, a package): the tunnel keeps its own'
+# the kernel drops a mount when the file under it is replaced; the keeper of each program mounts it again
+replaced() { local f; f=$(readlink -f "$1"); cp -a "$f" "$f.nslanes-new" && mv -f "$f.nslanes-new" "$f"; }
+cat >/tmp/files.sh <<'EOF2'
+look() { grep -q '^# nslanes' /etc/resolv.conf && r=own || r=MAIN; grep -qE '^hosts:.*(resolve|mdns)' /etc/nsswitch.conf && n=MAIN || n=own; echo "$1 resolv=$r nsswitch=$n"; }
+look before; sleep 12; look after
+EOF2
+# openSUSE has only the one in /usr/etc; a tunnel gets its own version when it starts
+[[ -e /etc/nsswitch.conf ]] || { cp /usr/etc/nsswitch.conf /etc/nsswitch.conf; systemctl stop nslanes@test; }
+cp -a --remove-destination "$(readlink -f /etc/nsswitch.conf)" /root/nsswitch.ok
+grep -q '^hosts:.*resolve' /etc/nsswitch.conf || sed -i 's/^hosts:.*/hosts: files resolve dns/' /etc/nsswitch.conf
+T 'setsid nslanes test sh /tmp/files.sh >/tmp/files.log 2>&1 </dev/null & sleep 2'
+# shellcheck disable=SC2154    # lib.sh: what the self-test says
+[[ $families != *'-4: ok'* ]] || T 'setsid nslanes -4 test sh /tmp/files.sh >/tmp/files4.log 2>&1 </dev/null & sleep 2'
+T 'curl -s -m 10 -o /dev/null -x socks5h://127.0.0.1:1081 http://10.99.0.1:8000/'
+replaced /etc/resolv.conf; replaced /etc/nsswitch.conf
+sleep 4
+# shellcheck disable=SC2016    # expanded by sh
+expect 'the proxy has its own files again' 'nslanes: DNS.*hosts: files myhostname dns' -- sh -c 'nsenter --mount -t "$(pgrep -x microsocks | head -1)" sh -c "cat /etc/resolv.conf; grep ^hosts /etc/nsswitch.conf"'
+sleep 8
+expect 'a running program has its own files again' 'before resolv=own nsswitch=own.after resolv=own nsswitch=own' -- cat /tmp/files.log
+[[ $families != *'-4: ok'* ]] || expect 'with -4 too' 'before resolv=own nsswitch=own.after resolv=own nsswitch=own' -- cat /tmp/files4.log
+cat /root/nsswitch.ok >/etc/nsswitch.conf
+expect_T 'the keeper is not a child of the program' 'no children' 'nslanes test python3 -c "
+import os
+try: os.wait(); print(\"A CHILD\")
+except ChildProcessError: print(\"no children\")"'
+sleep 3
+# one, of the proxy
+expect 'no keeper is left behind' '^1.\[rc' -- sh -c 'ps -eo args | grep -cE "^sh -c pid=.1 resolv="'
+
+echo '##### an error in the settings: said as it is, and a tunnel still goes down'
+T 'setsid nslanes wgx sleep 60 >/dev/null 2>&1 </dev/null & sleep 3'
+cp -p /etc/nslanes/nslanes.conf /root/nslanes.conf.ok; echo 'EXCLUSIVE="Wrong"' >>/etc/nslanes/nslanes.conf
+expect_T 'the error is named' 'invalid prefix in EXCLUSIVE.*rc=[1-9]' 'nslanes wgx true'
+expect_T 'the overview works' 'wgx +wg +up.*rc=0' 'nslanes'
+r systemctl stop nslanes@wgx
+expect 'stopped, not failed' '^inactive' -- systemctl is-active nslanes@wgx
+expect 'no namespace left' '!(^|[[:space:]])wgx' -- ip netns list
+cp -p /root/nslanes.conf.ok /etc/nslanes/nslanes.conf
+pkill -u tester -x sleep
+
+echo '##### Address with its network, which AllowedIPs contains too; an administrator'"'"'s own file in /etc/netns; hosts: indented'
+cp -p s.key wgsrv.key    # where wg_tunnel looks for it
+wg_tunnel net wgsrv 127.0.0.1:51820 10.99.0.5 '10.99.0.0/24, 0.0.0.0/0'
+sed -i 's|^Address = .*|Address = 10.99.0.5/24|' /etc/nslanes/tunnels/net.conf
+mkdir -p /etc/netns/net; echo '10.99.0.1 own.nslanes.test' >/etc/netns/net/hosts
+cp -a --remove-destination "$(readlink -f /etc/nsswitch.conf)" /root/nsswitch.ok; sed -i 's/^hosts:.*/  hosts : resolve mdns4 dns/' /etc/nsswitch.conf
+expect_T 'own network in AllowedIPs' 'default dev wg-net.*10\.99\.0\.0/24 dev wg-net.*own\.nslanes\.test.*200.*rc=0' 'nslanes net sh -c "ip route; cat /etc/hosts; curl -s -m 5 -o /dev/null -w \"%{http_code}\n\" http://10.99.0.1:8000/"'
+expect_T 'an indented hosts: line' '^hosts: files myhostname dns.\[rc' 'nslanes net grep hosts: /etc/nsswitch.conf'
+ln -s /nonexistent /etc/netns/net/adangling
+T 'setsid nslanes net sh /tmp/files.sh >/tmp/files5.log 2>&1 </dev/null & sleep 2'
+cat /root/nsswitch.ok >/etc/nsswitch.conf; replaced /etc/resolv.conf; replaced /etc/nsswitch.conf; sleep 12
+expect 'its own files come back also beside a dangling link' 'before resolv=own nsswitch=own.after resolv=own nsswitch=own' -- cat /tmp/files5.log
+r systemctl stop nslanes@net
+expect 'the administrator'"'"'s file stays, ours are gone' '^adangling.hosts.\[rc=0' -- ls /etc/netns/net
+
+echo '##### an exclusive group: a refused "permanent" changes nothing'
+wg_tunnel grp-a wgsrv 127.0.0.1:51820 10.99.0.6; wg_tunnel grp-b wgsrv 127.0.0.1:51820 10.99.0.7
+echo 'EXCLUSIVE="grp"' >>/etc/nslanes/nslanes.conf
+T 'sudo -n /usr/local/libexec/nslanes-helper enable grp-a; setsid nslanes grp-a sleep 30 >/dev/null 2>&1 </dev/null & sleep 3'
+expect_T 'refused: the other is in use' 'is in use.*rc=125' 'sudo -n /usr/local/libexec/nslanes-helper enable grp-b'
+expect 'the other stays permanent' '^enabled' -- systemctl is-enabled nslanes@grp-a
+pkill -u tester -x sleep; sleep 1
+expect_T 'then it takes over' '\[rc=0' 'sudo -n /usr/local/libexec/nslanes-helper enable grp-b'
+expect 'the other is not permanent any more' '^disabled' -- systemctl is-enabled nslanes@grp-a
+expect 'nor up' '^inactive' -- systemctl is-active nslanes@grp-a
+T 'sudo -n /usr/local/libexec/nslanes-helper disable grp-b'
+cp -p /root/nslanes.conf.ok /etc/nslanes/nslanes.conf
+
+echo '##### a proxy switched on from a shell in a tunnel: the ports of the main network count'
+(setsid python3 -m http.server --bind 127.0.0.1 1082 >/dev/null 2>&1 &); sleep 1
+expect_T 'a port taken outside is skipped' '127\.0\.0\.1:1083.*rc=0' 'nslanes test nslanes --proxy wgx on'
+T 'nslanes --proxy wgx off'
+
+echo '##### standard error without a terminal: as it comes, also when nslanes is killed'
+# shellcheck disable=SC2016    # expanded by the tester's shell, up to the last of them
+{
+expect_T 'stderr comes at once' 'soon: .early.*end: .early.late. rc=3' 'nslanes test sh -c "echo early >&2; sleep 4; echo late >&2; exit 3" 2>/tmp/err.log & sleep 2; echo "soon: [$(cat /tmp/err.log)]"; wait $!; rc=$?; echo "end: [$(cat /tmp/err.log)] rc=$rc"'
+expect_T 'a program may end with 125 itself' 'mine.*rc=125' 'nslanes test sh -c "echo mine >&2; exit 125" 2>&1 | cat; exit ${PIPESTATUS[0]}'
+expect_T 'the helper says its error once' '^nslanes: unknown tunnel .nothere. [^:]*: [^:]*rc=1' 'nslanes nothere true'
+expect_T 'a program left in the background does not hold nslanes up' 'took [0-3] s' 's=$SECONDS; nslanes test sh -c "sleep 20 &" 2>/tmp/err3.log; echo "took $((SECONDS - s)) s"'
+pkill -u tester -x sleep
+expect_T 'no files left' '^none' 'ls "${XDG_RUNTIME_DIR:-/tmp}" | grep "^nslanes-" || echo none'
+}
+
 echo '##### a new version installed while programs and the watcher run: they end as if nothing had happened'
 # bash reads a script as it goes. The new version has a block where the old one ends: whoever read on there would
 # run its lines; a new start skips them.

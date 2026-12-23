@@ -277,7 +277,7 @@ reap() {
             return 0
         fi
         unlock
-        sleep 3
+        sleep 3 || true    # killed alone: look again at once
     done
 }
 
@@ -290,17 +290,19 @@ start_reaper() {
 }
 
 # bring_up TUNNEL [permanent] – with the lock held; on failure the reason is in $err and the status is 1.
-# A running tunnel of the same exclusive group goes down first unless something runs in it; with "permanent"
-# the others of the group also stop being permanent (they would all start at boot).
+# A running tunnel of the same exclusive group (also one that is just starting) goes down first unless something runs
+# in it; with "permanent" the others of the group also stop being permanent (they would all start at boot).
+# Interrupted while an on-demand tunnel starts (Ctrl+C), it takes the start back: systemd would go on with it, and
+# nothing would watch the tunnel then. Uses the EXIT trap: callers set theirs afterwards.
+starting=
 bring_up() {
-    local name=$1 permanent=${2:-} group other msg
+    local name=$1 permanent=${2:-} group other msg rc=0
     err=
     group=$(group_of "$name")
     if [[ -n $group ]]; then
         for other in $(tunnel_names); do
             [[ $other != "$name" && $other == "$group"-* ]] || continue
-            [[ -z $permanent ]] || systemctl disable -q "nslanes@$other.service" 2>/dev/null || true
-            systemctl -q is-active "nslanes@$other.service" || continue
+            [[ $(systemctl show -P ActiveState "nslanes@$other.service") != @(inactive|failed) ]] || continue
             if in_use "$other"; then
                 err="tunnel $other is in use (programs or its proxy) and only one $group-* tunnel can run – end them first"
                 return 1
@@ -309,13 +311,25 @@ bring_up() {
         done
     fi
     if ! systemctl -q is-active "nslanes@$name.service"; then
+        if ! systemctl -q is-enabled "nslanes@$name.service" 2>/dev/null; then
+            starting=$name
+            trap 'systemctl stop --no-block "nslanes@$starting.service"' EXIT
+        fi
         # systemctl's own "Job for … failed" is not shown: the reason follows below
-        if ! systemctl start "nslanes@$name.service" 2>/dev/null; then
+        systemctl start "nslanes@$name.service" 2>/dev/null || rc=$?
+        trap - EXIT
+        if (( rc )); then
             # the reason, when the helper gave one in the unit
             msg=$(journalctl -q -o cat -n 5 -u "nslanes@$name.service" 2>/dev/null | sed -n 's/^nslanes: //p' | tail -n 1)
             err="tunnel $name failed to come up${msg:+: $msg} (journalctl -u nslanes@$name)"
             return 1
         fi
+    fi
+    if [[ -n $group && -n $permanent ]]; then    # only now: a refusal or a failure changes nothing
+        for other in $(tunnel_names); do
+            [[ $other != "$name" && $other == "$group"-* ]] || continue
+            systemctl disable -q "nslanes@$other.service" 2>/dev/null || true
+        done
     fi
 }
 
@@ -670,9 +684,9 @@ ns_create() {
     # without resolve and mdns, which would ask outside the tunnel. ip netns exec replaces only files that exist in
     # /etc: a system that keeps the default in /usr/etc alone (openSUSE) must not ask outside in that default.
     if [[ -e /etc/nsswitch.conf ]]; then
-        sed -E 's/^hosts:.*/hosts: files myhostname dns/' /etc/nsswitch.conf >"/etc/netns/$name/nsswitch.conf"
+        sed -E 's/^[[:space:]]*hosts[[:space:]:].*/hosts: files myhostname dns/' /etc/nsswitch.conf >"/etc/netns/$name/nsswitch.conf"
     elif [[ -r /usr/etc/nsswitch.conf ]]; then
-        read -ra words <<<"$(sed -nE 's/^hosts:[[:space:]]*//p' /usr/etc/nsswitch.conf | head -n 1)"
+        read -ra words <<<"$(sed -nE 's/^[[:space:]]*hosts[[:space:]:][[:space:]:]*//p' /usr/etc/nsswitch.conf | head -n 1)"
         for w in "${words[@]}"; do
             [[ $w == '['* || $w == *']' || $w =~ ^(files|dns|myhostname)$ ]] ||
                 die "hosts: in /usr/etc/nsswitch.conf asks $w, which answers outside the tunnel – copy that file to /etc/nsswitch.conf, nslanes then leaves $w out in its tunnels"
@@ -715,14 +729,13 @@ wg_up() {
         ip -n "$name" link set "$iface" mtu "${mtu[0]}"
     fi
     ip -n "$name" link set "$iface" up
-    # Routes from AllowedIPs (0.0.0.0/0 and ::/0 = default route), as wg-quick does
+    # Routes from AllowedIPs (0.0.0.0/0 and ::/0 = default route), as wg-quick does: not where one through the tunnel is
+    # there already (Address with its network, 10.0.0.2/24, gives one)
     for cidr in $routes; do
         [[ $cidr == */* ]] || continue    # a peer without AllowedIPs: "(none)"
-        if [[ $cidr == *:* ]]; then
-            ip -n "$name" -6 route add "$cidr" dev "$iface"
-        else
-            ip -n "$name" -4 route add "$cidr" dev "$iface"
-        fi
+        if [[ $cidr == *:* ]]; then a=-6; else a=-4; fi
+        [[ -n $(ip -n "$name" "$a" route show dev "$iface" match "$cidr" 2>/dev/null) ]] ||
+            ip -n "$name" "$a" route add "$cidr" dev "$iface"
     done
 
     {
@@ -799,7 +812,7 @@ unset w
 # ovpn_sanitise TUNNEL – writes the copy OpenVPN gets to $ovpn_dir/TUNNEL.conf (root, 0600); a leftover .tmp of
 # a refused configuration is removed by tunnel_down
 ovpn_sanitise() {
-    local name=$1 conf=$conf_dir/$1.ovpn out=$ovpn_dir/$1.conf line word rest tag='' skip='' auth=0 fd n=0
+    local name=$1 conf=$conf_dir/$1.ovpn out=$ovpn_dir/$1.conf line word rest tag='' skip='' pem='' had='' auth=0 fd n=0
     local dropped=() blocks=()
     local -A seen=()
     [[ -r $conf ]] || die "$conf is missing"
@@ -817,10 +830,17 @@ ovpn_sanitise() {
         line=${line//$'\t'/ }
         if [[ -n $tag ]]; then                          # inside a block, up to its end tag
             if [[ $line =~ ^\ *\</([a-z0-9-]+)\>\ *$ && ${BASH_REMATCH[1]} == "$tag" ]]; then
+                [[ -n $skip || -n $had || $tag == pkcs12 ]] || die "$conf:$n: no PEM data (-----BEGIN …) in <$tag>"
                 [[ -n $skip ]] || emit "</$tag>"
-                tag='' skip=''
+                tag='' skip='' pem=''
             elif [[ -z $skip ]]; then
-                if [[ $line =~ ^-----(BEGIN|END)\ [A-Za-z0-9\ -]{1,60}-----$ || $line =~ ^[A-Za-z0-9+/=]{1,100}$ ]]; then
+                line=${line#"${line%%[! ]*}"} line=${line%"${line##*[! ]}"}
+                if [[ $line =~ ^-----(BEGIN|END)\ [A-Za-z0-9\ -]{1,60}-----$ ]]; then
+                    emit "$line"
+                    if [[ $line == -----BEGIN* ]]; then pem=1 had=1; else pem=''; fi
+                elif [[ -z $pem && $tag != pkcs12 && $line != *-----BEGIN* && $line != *-----END* ]]; then
+                    :    # around the PEM parts: the readable copy of a certificate (easy-rsa), left out
+                elif [[ $line =~ ^[A-Za-z0-9+/=]{1,100}$ ]]; then
                     emit "$line"
                 elif [[ ! $line =~ ^\ *(#.*)?$ ]]; then  # comments and empty lines are left out
                     die "$conf:$n: unexpected content in <$tag> – not taken"
@@ -833,6 +853,7 @@ ovpn_sanitise() {
         if [[ $line =~ ^\<([a-z0-9-]+)\>\ *$ ]]; then
             tag=${BASH_REMATCH[1]}
             if [[ -n ${ovpn_blocks[$tag]:-} ]]; then
+                had=''
                 emit "<$tag>"
             else
                 skip=1
@@ -845,6 +866,9 @@ ovpn_sanitise() {
         else
             word=${line%% *} rest=''
         fi
+        case $word in
+            remote|proto|verb) rest=${rest%% [#;]*} ;;  # checked below: without a comment after the value
+        esac
         rest=${rest%"${rest##*[! ]}"}                   # trailing white space
         case $word in
             auth-user-pass)                             # only TUNNEL.auth, whatever the file names
@@ -1523,7 +1547,9 @@ tunnel_down() {
         ip -n "$name" link set "$dev" netns /proc/1/ns/net 2>/dev/null || warn "$dev could not go back to the main network"
     fi
     ip netns delete "$name" 2>/dev/null || true
-    rm -rf "/etc/netns/$name"
+    # only nslanes' own files: an administrator may have more there (hosts …)
+    rm -f "/etc/netns/$name/resolv.conf" "/etc/netns/$name/nsswitch.conf"
+    rmdir "/etc/netns/$name" 2>/dev/null || true
     rm -f "$health_dir/$name" "$health_dir/.$name".*
     rm -f "$owned_dir/$name" "$ovpn_dir/$name.conf" "$ovpn_dir/$name.conf.tmp" \
         "$tmp_dir/$name.dhcpcd.conf" "$tmp_dir/$name.lease" "$tmp_dir/$name.port"
@@ -1540,13 +1566,32 @@ nscd_prepare() {
     install -d -m 0755 "$nscd_dir"
     ! command -v restorecon >/dev/null || restorecon "$nscd_dir" 2>/dev/null || true
 }
-# sh -c "$hide_sh" RESOLV COMMAND… – in the mount namespace ip netns exec made: hide the socket, put the file RESOLV
-# (when not empty) over /etc/resolv.conf and become COMMAND
+# sh -c "$hide_sh" TUNNEL RESOLV "$keep_sh" COMMAND… – in the mount namespace ip netns exec made: hide the socket, put the
+# file RESOLV (when not empty) over /etc/resolv.conf, leave the keeper behind and become COMMAND
 # shellcheck disable=SC2016    # expanded by sh
 hide_sh='mount -t tmpfs -o mode=0755,size=4k,ro,nosuid,nodev,noexec nslanes /run/nscd &&
-    { [ -z "$0" ] || mount --bind "$0" /etc/resolv.conf; } ||
+    { [ -z "$1" ] || mount --bind "$1" /etc/resolv.conf; } ||
     { echo "nslanes: cannot prepare the files of the tunnel (mount failed)" >&2; exit 125; }
+    (setsid nsenter --net=/proc/1/ns/net sh -c "$2" "$0" "$$" "$1" </dev/null >/dev/null 2>&1 &)
+    shift 2
     exec "$@"'
+# The keeper: when a file in the main network's /etc is replaced (NetworkManager and systemd-resolved write resolv.conf
+# as a new file and rename it), the kernel drops what is mounted over the old one, in every mount namespace. A running
+# program would then see the main network's resolv.conf (its names stop resolving) or nsswitch.conf (names asked outside
+# the tunnel). So as long as the program lives, whatever is gone is mounted again. As root in the mount namespace made
+# for the program, which the program cannot change (one it makes itself is another one); not a child of the program,
+# which may wait for all of its children, and in the main network, so that it does not count as a program in the tunnel.
+# shellcheck disable=SC2016    # expanded by sh
+keep_sh='pid=$1 resolv=$2
+    cd /
+    while sleep 2 && [ -d "/proc/$pid" ] && [ -e "/etc/netns/$0/resolv.conf" ]; do    # until either is gone
+        for f in /etc/netns/"$0"/*; do
+            to=/etc/${f##*/}
+            [ -z "$resolv" ] || [ "$to" != /etc/resolv.conf ] || f=$resolv
+            [ ! -e "$f" ] || [ ! -e "$to" ] || [ "$f" -ef "$to" ] || mount --bind "$f" "$to"
+        done
+        [ ! -S /run/nscd/socket ] || mount -t tmpfs -o mode=0755,size=4k,ro,nosuid,nodev,noexec nslanes /run/nscd
+    done'
 
 # --- -4 / -6 -------------------------------------------------------------------------------------------------
 # seccomp_filter 4|6 – classic BPF for setpriv --seccomp-filter: socket() of the other family fails with
@@ -1660,7 +1705,8 @@ proxy_free_port() {
     done
     for (( p = port_base; p < port_base + 119; p++ )); do
         [[ $taken == *" $p "* ]] && continue
-        [[ -n $(ss -Hltn "sport = :$p") ]] && continue
+        # of the main network, also when called from a shell in a tunnel
+        [[ -n $(nsenter --net=/proc/1/ns/net -- ss -Hltn "sport = :$p") ]] && continue
         echo "$p"
         return 0
     done
@@ -1713,7 +1759,7 @@ proxy_off() {
 proxy_serve() {
     local name=$1 proxyd_bin i pid marker
     local drop=(setpriv --reuid="$nobody" --regid="$nobody" --clear-groups --no-new-privs --)
-    local hide=(sh -c "$hide_sh" '')
+    local hide=(sh -c "$hide_sh" "$name" '' "$keep_sh")
     nscd_prepare
     proxyd_bin=$(proxyd) || die "systemd-socket-proxyd is not installed"
     if [[ -e $paused_dir/$name ]]; then
@@ -1819,8 +1865,8 @@ run_cmd() {
     # Ctrl+C and friends belong to the program; the helper only waits for it to end and cleans up
     trap ':' INT TERM HUP
     nscd_prepare
-    ip netns exec "$name" sh -c "$hide_sh" "$resolv" setpriv --reuid="$uid" --regid="$gid" --init-groups --reset-env "${limit[@]}" \
-        -- "$@" || rc=$?
+    ip netns exec "$name" sh -c "$hide_sh" "$name" "$resolv" "$keep_sh" \
+        setpriv --reuid="$uid" --regid="$gid" --init-groups --reset-env "${limit[@]}" -- "$@" || rc=$?
     exit "$rc"
 }
 
@@ -1828,7 +1874,6 @@ run_cmd() {
 # One block that ends with exit, read as a whole before it runs: bash reads a script as it goes, and a new version
 # may be installed while this one waits for a program or a tunnel.
 {
-read_settings
 # dhcpcd runs its script without arguments; the tunnel comes from its -e (sudo never passes the environment on,
 # and link-hook checks who called it)
 if (( $# == 0 )) && [[ -n ${NSLANES_LINK:-} && -n ${reason:-} ]]; then
@@ -1836,6 +1881,14 @@ if (( $# == 0 )) && [[ -n ${NSLANES_LINK:-} && -n ${reason:-} ]]; then
 fi
 cmd=${1:-}
 (( $# )) && shift
+# an error in the settings must not keep a running tunnel from being taken down (or its scripts from working), nor nslanes
+# from finding the helper; these need no settings
+case $cmd in
+    up|down|ovpn-up|link-hook|list|selftest|--version) ;;
+    # the watcher too: without the settings it only does not know the exclusive group, whose lock it would take
+    reap|reap-start) if (read_settings); then read_settings; fi ;;
+    *) read_settings ;;
+esac
 case $cmd in
     --version)
         echo "nslanes $VERSION api $API"

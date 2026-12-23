@@ -317,7 +317,8 @@ fail() { msgs+=("$R $(plain "$sign_bad $*")"); }
 # Esc [ A (or Esc O A); over ssh or mosh its bytes may arrive apart, so wait a bit for the rest.
 read_key() {
     local k c1 c2
-    IFS= read -rsn1 -d '' -t "$1" k || { echo; return 0; }
+    # not a timeout (> 128): the terminal is gone, every further read would fail at once
+    IFS= read -rsn1 -d '' -t "$1" k || { (( $? > 128 )) && echo || echo q; return 0; }
     case $k in
         $'\e')
             IFS= read -rsn1 -d '' -t 0.3 c1 || { echo esc; return 0; }
@@ -606,7 +607,8 @@ ff_userjs() {
 # ff_guard DIR LABEL – a profile can run only once: another "firefox -P X" would only open a window in the
 # instance already running, which may be in another tunnel or outside of any.
 ff_guard() {
-    local dir=$1 label=$2 sig pid where running
+    local dir label=$2 sig pid where running
+    dir=$(readlink -f -- "$1") || return 0        # as /proc shows it, also when a symlink leads there
     sig=$(readlink -- "$dir/lock") || return 0    # not running
     pid=${sig##*[:+]}                             # lock -> "IP:+PID"
     if [[ $pid =~ ^[0-9]+$ && -n $(find "/proc/$pid/fd" -lname "$dir/*" -print -quit 2>/dev/null) ]]; then
@@ -785,14 +787,20 @@ rc=0
 if [[ -t 2 ]]; then
     sudo -n "$helper" run ${family:+"-$family"} "$tunnel" "$self" --inside "$envfile" "$@" || rc=$?
 else
+    # standard error goes on as it comes; only its end is kept, for the notification
     errfile=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/nslanes-err.XXXXXX")
-    sudo -n "$helper" run ${family:+"-$family"} "$tunnel" "$self" --inside "$envfile" "$@" 2>"$errfile" || rc=$?
-    if (( rc == 125 )); then    # the helper's own error: its last line, once, also as a notification
-        head -n -1 -- "$errfile" >&2
+    exec {errpipe}> >(trap '' INT TERM HUP; exec tee >(exec tail -c 4096 >"$errfile") >&2)
+    tee_pid=$!
+    sudo -n "$helper" run ${family:+"-$family"} "$tunnel" "$self" --inside "$envfile" "$@" 2>&"$errpipe" || rc=$?
+    exec {errpipe}>&-
+    # its last lines – but do not wait for programs that stay behind in the background and hold it open
+    for (( i = 0; i < 20; i++ )); do kill -0 "$tee_pid" 2>/dev/null || break; sleep 0.05; done
+    if (( rc == 125 )) && [[ -e $envfile ]]; then    # the helper's own error (the program never started): notify too
+        for (( i = 0; i < 20; i++ )); do [[ ! -s $errfile ]] || break; sleep 0.05; done
         msg=$(tail -n 1 -- "$errfile")
-        die "${msg#nslanes: }"
+        notify-send -a nslanes -i dialog-error nslanes "${msg#nslanes: }" 2>/dev/null || true
+        exit 1
     fi
-    cat -- "$errfile" >&2
 fi
 exit "$rc"
 }

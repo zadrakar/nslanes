@@ -82,7 +82,8 @@ soft_expect_T 'internet through the port' '200.*rc=0' 'nslanes xy curl -s -m 10 
 expect_T 'DHCP: the device on the desk' 'bench device.*rc=0' 'nslanes xy curl -s -m 5 http://10.0.2.100/'
 T 'nslanes -4 xy curl -s -m 10 -o /dev/null -w "%{http_code}\n" https://deb.debian.org/'
 echo '##### on demand: down once nothing runs in it (its own dhcpcd does not count)'
-for (( i = 0; i < 20; i++ )); do systemctl -q is-active nslanes@xy || break; sleep 1; done
+# not only "not active": deactivating takes a tenth of a second
+wait_for 20 sh -c 'systemctl is-active nslanes@xy | grep -qxE "inactive|failed"'
 expect 'on demand: down with its dhcpcd' 'inactive' -- systemctl is-active nslanes@xy
 r journalctl -b --no-pager -o cat -u nslanes@xy
 r ls -A /run/dhcpcd

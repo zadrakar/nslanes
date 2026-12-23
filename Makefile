@@ -46,7 +46,7 @@ FILES = $(BINDIR)/nslanes $(HELPER) \
 	$(MANDIR)/man1/nslanes.1 $(ZSHCOMPDIR)/_nslanes $(BASHCOMPDIR)/nslanes
 
 SCRIPTS = nslanes nslanes-helper completions/nslanes.bash $(wildcard tools/*)
-TESTS = $(wildcard tests/vm/*.sh tests/menu/*.sh tests/watch/*.sh)
+TESTS = $(wildcard tests/vm/*.sh tests/menu/*.sh tests/watch/*.sh tests/ovpn/*.sh)
 
 .PHONY: all version install-files install uninstall check-installed check check-man release-check
 
@@ -138,6 +138,7 @@ check: check-man
 	zsh -n completions/_nslanes
 	tests/menu/render.sh
 	tests/watch/sim.sh
+	tests/ovpn/sanitise.sh
 	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
 	$(MAKE) --no-print-directory -s DESTDIR=$$tmp PREFIX=/usr LIBEXECDIR=/usr/lib/nslanes install-files >/dev/null && \
 	mkdir $$tmp/units && cd $$tmp/units && \
