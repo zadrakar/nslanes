@@ -503,6 +503,7 @@ watch_wg() {
         offset=$a
         last=$now
         what=
+        # shellcheck disable=SC2016    # expanded by sh
         while read -r a b c; do
             case $a in
                 @*) what=$a ;;

@@ -147,6 +147,7 @@ fi
 sleep 6
 expect 'an nscd started later is not visible to a running program' '^listed' -- cat /tmp/nscd-later.log
 T 'curl -s -m 10 -o /dev/null -x socks5h://127.0.0.1:1081 http://10.99.0.1:8000/'
+# shellcheck disable=SC2016    # expanded by sh
 expect 'not for the proxy' '^empty' -- sh -c 'p=$(pgrep -x microsocks | head -1); test -n "$p" && test -z "$(ls -A /proc/$p/root/run/nscd)" && echo empty'
 systemctl stop nscd nscd.socket 2>/dev/null
 
