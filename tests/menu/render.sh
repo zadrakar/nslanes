@@ -93,8 +93,9 @@ draw() {
         (( ${#l} <= cols )) || complain "$*: a line of ${#l} characters: $l"
         [[ $l != *[![:print:]]* ]] || complain "$*: control characters, or not ASCII: $(printf '%q' "$l")"
     done
-    # nslanes' own escape codes, nothing else: home, clear the rest of the line and screen, the keys' line, colours
-    rest=$(sed -E "s/$sgr//g; s/^\x1b\[H//; s/\x1b\[K(\r?)\$/\1/; s/^\x1b\[J\x1b\[$footer_row;1H//; s/\r\$//" "$tmp/raw")
+    # nslanes' own escape codes, nothing else: home, clear the rest of the line, the keys' line, colours, and the rest
+    # of the screen cleared at the very end: before the keys it would make them blink
+    rest=$(sed -E "s/$sgr//g; s/^\x1b\[H//; \$s/\x1b\[J\$//; s/\x1b\[K(\r?)\$/\1/; s/^\x1b\[$footer_row;1H//; s/\r\$//" "$tmp/raw")
     [[ $rest != *[$'\e\r']* ]] || complain "$*: a control code that is not nslanes' own: $(printf '%q' "$rest")"
 }
 line_with() {    # line_with TEXT – sets found to the first line that has it

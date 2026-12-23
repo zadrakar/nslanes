@@ -36,8 +36,9 @@ show() {
     (( n < rows )) || n=$(( rows - 1 ))
     for l in "${scr[@]:0:n}"; do out+=$l$'\e[K\r\n'; done
     footer_row=$(( n + 1 ))
-    printf '%s\e[J' "$out"
+    printf '%s' "$out"
     show_footer dim "$1"
+    printf '\e[J'    # what is left of the old screen: only after the keys, or their line would blink
     scr=()
 }
 show_footer() {
