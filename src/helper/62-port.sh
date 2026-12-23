@@ -33,10 +33,7 @@ port_plan() {
         port_mac=$(link_mac_of "$port_dev")
     else
         port_spec=mac:$link_mac port_mac=$link_mac
-        for d in /sys/class/net/*; do
-            [[ -e $d/device ]] || continue
-            [[ $(<"$d/address") == "$port_mac" || $(link_mac_of "${d##*/}") == "$port_mac" ]] && port_dev=${d##*/}
-        done
+        port_dev=$(ports_with_mac "$port_mac" | tail -n 1)
     fi
     if [[ ( -z $port_mac || -z $port_dev ) && -r $tmp_dir/$name.port ]] && read -r d v _ <"$tmp_dir/$name.port"; then
         port_dev=${port_dev:-$d} port_mac=${port_mac:-$v}
@@ -104,7 +101,7 @@ port_apply() {
     nm_running || return 0
     if [[ $mode == keep && -n $port_dev && -e /sys/class/net/$port_dev ]]; then
         # connected or connecting: NetworkManager lets go of it first, with its addresses, routes and DNS
-        state=$(timeout 5 nmcli -t -g GENERAL.STATE device show "$port_dev" 2>/dev/null) || state=
+        state=$(nm_state "$port_dev")
         [[ -z $state || $state =~ ^(10|20|30)\  ]] || timeout 20 nmcli device disconnect "$port_dev" >/dev/null || true
     fi
     if ! timeout 20 nmcli general reload conf; then
@@ -118,7 +115,7 @@ port_apply() {
         timeout 5 nmcli device set "$port_dev" autoconnect yes 2>/dev/null || true
     else
         for (( n = 0; n < 50; n++ )); do
-            state=$(timeout 5 nmcli -t -g GENERAL.STATE device show "$port_dev" 2>/dev/null) || state=
+            state=$(nm_state "$port_dev")
             [[ -n $state && $state != 10* ]] || break
             sleep 0.1
         done

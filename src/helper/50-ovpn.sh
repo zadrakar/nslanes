@@ -135,13 +135,19 @@ ovpn_sanitise() {
 # would stay "active (exited)" without a tunnel. Its up script reports ready instead; when OpenVPN ends, this
 # process ends with an error, so the unit fails and ExecStopPost cleans up.
 ovpn_run() {
-    local name=$1 rc args help line reason='' part='' what touched
+    local name=$1 rc args help line reason='' last='' part='' what touched
     uptime_now; touched=$up_now
     command -v openvpn >/dev/null || die "openvpn is not installed (OpenVPN tunnels need it)"
     ns_create "$name"
     ovpn_sanitise "$name"
     echo "# nslanes: DNS from the OpenVPN server of $name (written when it connects)" >"/etc/netns/$name/resolv.conf"
-    args=(--config "$ovpn_dir/$name.conf" --dev "ov-$name" --dev-type tun --persist-tun
+    # the filters first, so that one in the configuration cannot win: a server could raise the verbosity until OpenVPN
+    # logs keys. They compare what the server wrote, and OpenVPN then removes quotes and backslashes ("verb" 9, \ verb 9):
+    # an option that starts with one is ignored too. Further on in a word it accepts neither.
+    # shellcheck disable=SC1003    # one backslash
+    args=(--pull-filter ignore verb --pull-filter ignore mute
+          --pull-filter ignore '"' --pull-filter ignore "'" --pull-filter ignore '\'
+          --config "$ovpn_dir/$name.conf" --dev "ov-$name" --dev-type tun --persist-tun
           --ifconfig-noexec --route-noexec --script-security 2 --up "$HELPER ovpn-up $name" --up-restart
           --setenv NSLANES_NOTIFY_SOCKET "${NOTIFY_SOCKET:-}" --suppress-timestamps
           --nobind --auth-retry none --mute 0)
@@ -158,7 +164,8 @@ ovpn_run() {
     # loop runs in this shell.
     shopt -s lastpipe
     set +e
-    health_write "$name" connecting "connecting"
+    health_write "$name" connecting "waiting for the server"
+    ready_early "$name"
     env -u NOTIFY_SOCKET openvpn "${args[@]}" </dev/null 2>&1 | while :; do
         # a connected OpenVPN is silent for hours: the timeout keeps the health file fresh
         uptime_now
@@ -178,9 +185,13 @@ ovpn_run() {
             *'SIGUSR1['*|*'Restart pause'*)        ovpn_health "$name" '' ;;
         esac
         case $line in
+            *'Exiting due to fatal error'*) ;;
+            *) last=$line ;;
+        esac
+        case $line in
             *AUTH_FAILED*|*auth-failure*)   reason="the server refused the user name or password ($conf_dir/$name.auth)" ;;
             *'Options error:'*)             reason="openvpn: ${line#*Options error: }" ;;
-            *'Exiting due to fatal error'*) [[ -n $reason ]] || reason="openvpn: fatal error" ;;
+            *'Exiting due to fatal error'*) [[ -n $reason ]] || reason="openvpn: ${last:-fatal error}" ;;
             # connected: what went wrong on the way is past (OpenVPN ≥ 2.7 reports a pushed option it refuses
             # as an "Options error" too, and goes on)
             # (the up script has written the health; again here in case a line about the reconnect came late)
@@ -285,9 +296,7 @@ ovpn_up() {
     resolv_write "$name" "DNS from the OpenVPN server of $name" "${servers[*]}" "${search[*]}" ||
         warn "the server of $name pushed no DNS server – names will not resolve in the tunnel"
 
-    if [[ -n ${NSLANES_NOTIFY_SOCKET:-} ]]; then
-        NOTIFY_SOCKET=$NSLANES_NOTIFY_SOCKET systemd-notify --ready --status=works || true
-    fi
+    ready
     health_write "$name" ok "connected since $(printf '%(%H:%M)T')"
 }
 

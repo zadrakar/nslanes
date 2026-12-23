@@ -2,9 +2,11 @@
 [Unit]
 Description=nslanes tunnel %i in its own network namespace
 Documentation=https://github.com/zadrakar/nslanes
-# The endpoint is resolved at start, so the network and DNS are needed
+# The server is looked up at start: with the network there it connects at once, not some seconds later
 Wants=network-online.target nss-lookup.target
 After=network-online.target nss-lookup.target
+# No limit on starts: each of many commands in a script may start an on-demand tunnel
+StartLimitIntervalSec=0
 
 [Service]
 # The helper configures the tunnel, reports ready and stays the main process for the life of the tunnel: it watches a

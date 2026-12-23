@@ -31,8 +31,8 @@ read_settings() {
 }
 
 # --- tunnels -------------------------------------------------------------------------------------------------
-# tunnel_type NAME – wg (NAME.conf), ovpn (NAME.ovpn), link (NAME.link, a network port), conflict (more than
-# one of them: refused) or nothing
+# tunnel_files NAME – its configurations; tunnel_type NAME – wg (NAME.conf), ovpn (NAME.ovpn),
+# link (NAME.link, a network port), conflict (more than one of them: refused) or nothing
 tunnel_files() {
     local ext
     for ext in conf ovpn link; do
@@ -51,8 +51,16 @@ tunnel_type() {
     esac
 }
 
-# "NAME TYPE" per configured tunnel, sorted; "NAME link share" for a network port the main network uses while
-# the tunnel is down (SHARE=yes)
+# configurations whose name cannot be a tunnel's: "! FILE"
+unused_files() {
+    local f n
+    for f in "$conf_dir"/*.conf "$conf_dir"/*.ovpn "$conf_dir"/*.link; do
+        n=${f##*/}
+        [[ ! -f $f || ${n%.*} =~ $name_re ]] || printf '! %s\n' "$(printable "$n")"
+    done
+}
+# "NAME TYPE" per configured tunnel, sorted; "NAME link share" for a network port the main network uses while the tunnel
+# is down (SHARE=yes)
 tunnels() {
     local f n t
     local -A seen=()
@@ -70,6 +78,7 @@ tunnels() {
 tunnel_names() { tunnels | cut -d' ' -f1; }
 
 check_name() {
+    [[ -n $(tunnel_names) ]] || die "there are no tunnels yet – run nslanes to see how to add one"
     [[ $1 =~ $name_re ]] || die "unknown tunnel '$1' (available: $(tunnel_names | xargs))"
     case $(tunnel_type "$1") in
         wg|ovpn|link) ;;

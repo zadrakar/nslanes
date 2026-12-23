@@ -7,7 +7,7 @@ mkdir -p /root/src && tar xf /root/nslanes.tar -C /root/src || exit 1
 . /root/src/tests/vm/lib.sh || exit 1
 selinux_info
 H=/usr/local/libexec/nslanes-helper
-pkgs wireguard-tools openvpn microsocks nftables make sudo openssh-server tmux
+pkgs wireguard-tools openvpn openssl microsocks nftables make sudo openssh-server tmux
 add_tester
 cd /root/src || exit 1
 expect 'make install' 'installed nslanes 0.0.0-vmtest.*rc=0' -- make -s install VERSION=0.0.0-vmtest
@@ -17,6 +17,14 @@ wg_tunnel test srv 127.0.0.1:51820 10.99.0.2
 wg_tunnel wrong srv 127.0.0.1:51820 10.99.0.3
 sed -i "s|^PublicKey = .*|PublicKey = $(wg genkey | wg pubkey)|" /etc/nslanes/tunnels/wrong.conf
 printf 'client\nremote 127.0.0.1 1999 tcp-client\nconnect-retry-max 1\n<ca>\n</ca>\n' >/etc/nslanes/tunnels/nowhere.ovpn
+# a server that never answers: the start goes on until it is cancelled
+ovpn_pki
+{
+    printf 'client\nproto udp\nremote 203.0.113.1 1194\n'
+    for b in ca:ca.crt cert:client.crt key:client.key; do
+        printf '<%s>\n' "${b%%:*}"; cat "/root/pki/${b#*:}"; printf '</%s>\n' "${b%%:*}"
+    done
+} >/etc/nslanes/tunnels/silent.ovpn
 printf 'MAC=02:00:00:00:00:99\nADDRESS=10.9.0.1/24\n' >/etc/nslanes/tunnels/absent.link
 chmod 600 /etc/nslanes/tunnels/*
 r "$H" enable wrong
@@ -36,61 +44,116 @@ sees() {
     wait_for "${3:-8}" shows "$2" >/dev/null
     if shows "$2"; then verdict PASS "$1"; else verdict FAIL "$1" "expected $2"; tm capture-pane -p -t m; fi
 }
+gone() { ! shows "$1"; }
+key 'echo before' Enter
 key nslanes Enter
-sees 'the menu' 'TUNNEL +TYPE +STATE +MODE +PROXY +PROGRAMS'
+sees 'the list' 'TUNNEL +TYPE +STATE +MODE +PROXY +PROGRAMS'
 r tm capture-pane -p -t m
 sees 'a wrong key' 'wrong +wg +no reply +permanent'
-sees 'a server that is not there' 'nowhere +ovpn +failed'
-sees 'a port that is not there' 'absent +link +failed'
-sees 'network ports are last' '4 +absent'
+sees 'a configuration that cannot work' 'nowhere +ovpn +failed'
+sees 'a port that is not there' 'absent +port +failed'
+sees 'network ports are last' '5 +absent'
 expect 'colours' '38;5;14mtest.*38;5;13mabsent' -- tm capture-pane -p -e -t m
-# test is the second one: nowhere, test, wrong, absent
+check 'the menu has a screen of its own' gone '^before'
+
+# 1 nowhere, 2 silent, 3 test, 4 wrong, 5 absent
 key Down
-sees 'arrow down' '❯ 2 +test'
-key 2
-sees 'a number' '❯ 2 +test'
+sees 'arrow down' '❯ 2 +silent'
 tm send-keys -t m -H 1b; sleep 0.15; tm send-keys -t m -H 5b 42; sleep 1
-sees 'an arrow in two pieces' '❯ 3 +wrong'
-key 2
-key Enter
-sees 'the actions' 'start +bring it up'
+sees 'an arrow in two pieces' '❯ 3 +test'
+tm send-keys -t m -H 1b 5b 31 35 7e; sleep 1    # F5
+sees 'F5 is not the number 5' '❯ 3 +test'
+key 5
+sees 'a number opens the tunnel' 'absent +network port · failed'
+sees 'why it failed' 'no network port with the MAC address'
+sees 'only a network port can be shared' '7 +Share port'
 key Escape
 sees 'Esc goes back' 'TUNNEL +TYPE'
-key Enter; key 1
-sees 'start' '✔ test is up'
-key Enter
-sees 'permanent offered' 'permanent +permanent: up now'
-n=$(tm capture-pane -p -t m | sed -nE 's/^.? *([0-9]) +permanent .*/\1/p'); key "$n"
-sees 'permanent' 'test +wg +up +permanent'
-key Enter; sees 'health in the menu of the tunnel' 'health: handshake .* endpoint 127\.0\.0\.1:51820' 12
-n=$(tm capture-pane -p -t m | sed -nE 's/^.? *([0-9]) +proxy-on .*/\1/p'); key "$n"
-sees 'proxy-on' 'test +wg +up +permanent +:1081'
+key 1
+sees 'why OpenVPN failed' 'no PEM data'
+key q
+sees 'q goes back too' 'TUNNEL +TYPE'
+
+key 3
+sees 'the tunnel' 'test +WireGuard · down · on demand'
+sees 'the first action is harmless' '❯ 1 +Shell'
+sees 'no Firefox here' '2 +Firefox +not installed'
+tm send-keys -t m -H 1b 5b 31 35 7e; sleep 1
+sees 'F5 runs no action' '6 +Proxy +\[ \]'
+key 3
+sees 'Start' '✔ test is up until you stop it' 10
+sees 'it stays in the screen of the tunnel' 'test +WireGuard · up · by hand'
+sees 'its health' 'handshake .* · server 127\.0\.0\.1:51820' 12
+sees 'Stop' '4 +Stop +takes the tunnel down'
+key 5
+sees 'Permanent on' '✔ test is up and starts at every boot' 10
+sees 'the box is ticked' '5 +Permanent +\[x\]'
+key 6
+sees 'Proxy on' 'proxy for test: socks5h://127\.0\.0\.1:1081'
+sees 'the proxy in the screen' '6 +Proxy +\[x\] 127\.0\.0\.1:1081 .*listening'
 T 'setsid nslanes test sleep 300 >/dev/null 2>&1 </dev/null & sleep 2'
-sees 'the program' 'test .*sleep'
-key Enter
-sees 'stop+end offered' 'stop\+end'
-n=$(tm capture-pane -p -t m | sed -nE 's/^.? *([0-9]) +shell .*/\1/p'); pause=3 key "$n"
-sees 'a shell in the tunnel' 'Shell in the tunnel test'
+sees 'the program' 'running in it: sleep'
+sees 'Stop says what it ends' '4 +Stop +ends sleep'
+pause=3 key 1
+sees 'a shell in the tunnel' 'a shell in test – exit leaves it'
 # shellcheck disable=SC2016    # expanded by the shell in the tunnel
 key 'echo in=$NSLANES_TUNNEL' Enter
 sees 'really in it' '^in=test'
 key exit Enter
-sees 'back in the menu' 'TUNNEL +TYPE'
-key Enter
-n=$(tm capture-pane -p -t m | sed -nE 's/^.? *([0-9]) +stop\+end .*/\1/p'); pause=3 key "$n"
-sees 'stop+end' 'programs in test ended, test is down' 12
-expect 'the program has ended' 'rc=1' -- pgrep -x -u tester sleep
-key Enter
-n=$(tm capture-pane -p -t m | sed -nE 's/^.? *([0-9]) +on-demand .*/\1/p'); key "$n"
-sees 'on demand' 'test +wg +down +on demand'
-tm resize-window -t m -x 70; sleep 5
+sees 'back in the screen of the tunnel' 'test +WireGuard · up · permanent'
+key 4
+sees 'Stop asks' 'Stop test\? This ends sleep\. +y yes · n no'
+key n
+sees 'n: nothing happens' '4 +Stop +ends sleep'
+expect 'the program still runs' 'rc=0' -- pgrep -xf -u tester 'sleep 300'
+key 4; key y
+sees 'Stop' '✔ test is down, it starts again at boot \(its proxy is paused: Start resumes it' 15
+expect 'the program has ended' 'rc=1' -- pgrep -xf -u tester 'sleep 300'
+sees 'the proxy pauses' '6 +Proxy +\[x\] .*paused'
+key 5
+sees 'Permanent off' '✔ test no longer starts at boot'
+pause=3 key 1
+key exit Enter
+sees 'up on demand can be kept up' '3 +Start +keep it up until you stop it'
+key 3
+sees 'kept' 'test +WireGuard · up · by hand'
+sees 'Start resumed the proxy' '6 +Proxy +\[x\] .*listening'
+key 4
+sees 'stopped' '✔ test is down'
+key Left
+sees 'back in the list' 'test +wg +down +on demand +:1081 paused'
+
+echo '##### Ctrl+C cancels a start, not the menu'
+key 2
+sees 'the silent tunnel' 'silent +OpenVPN · down'
+pause=3 key 3
+sees 'progress' 'starting silent \(Ctrl\+C cancels\) … [0-9]+ s'
+expect 'it is starting' '^activating' -- systemctl is-active nslanes@silent
+key C-c
+sees 'cancelled' 'silent: cancelled' 15
+wait_for 15 is_down silent
+expect 'the start is taken back' '^(inactive|failed)' -- systemctl is-active nslanes@silent
+sees 'the menu is still there' 'silent +OpenVPN'
+key Escape
+
+echo '##### the size of the terminal'
+tm resize-window -t m -x 70; sleep 3
 r tm capture-pane -p -t m
-check 'a narrower window: one line per tunnel' test "$(tm capture-pane -p -t m | grep -cE '^.? *[0-9] +(nowhere|test|wrong|absent) ')" = 4
+sees 'narrower: without TYPE' 'TUNNEL +STATE +MODE'
+check 'one line per tunnel' test "$(tm capture-pane -p -t m | grep -cE '^.{0,4}[0-9] +(nowhere|silent|test|wrong|absent) ')" = 5
 check 'and one heading' test "$(tm capture-pane -p -t m | grep -c TUNNEL)" = 1
+tm resize-window -t m -x 50; sleep 3
+sees 'narrower still: without MODE' 'TUNNEL +STATE +PROXY'
+tm resize-window -t m -x 36; sleep 3
+sees 'too small' 'too small'
+tm resize-window -t m -x 100; sleep 3
+sees 'wide again' 'TUNNEL +TYPE +STATE'
 key q
+sees 'q ends the menu: the terminal as it was' '^before'
+check 'and nothing of the menu' gone 'TUNNEL +TYPE'
 key 'stty -a | tr " ;" "\n\n" | grep -xE -- "-?(echo|icanon)" | xargs echo tty:' Enter
-sees 'q restores the terminal' 'tty: icanon echo'
+sees 'the settings of the terminal are back' 'tty: icanon echo'
 expect 'the cursor is visible' '^1' -- tm display-message -p -t m '#{cursor_flag}'
-failed_units nslanes@nowhere.service nslanes@absent.service
+failed_units nslanes@nowhere.service nslanes@absent.service nslanes@silent.service
 denials
 end_test

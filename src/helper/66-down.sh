@@ -1,3 +1,4 @@
+# --- taking a tunnel down, whatever its type -----------------------------------------------------------------
 # Removes the tunnel only when nslanes created it (its mark in /run/nslanes/owned)
 tunnel_down() {
     local name=$1 iface dev mac mtu IFS=$' \t\n'    # also from a trap that ran in the middle of IFS= read
@@ -21,7 +22,7 @@ tunnel_down() {
     rm -f "/etc/netns/$name/resolv.conf" "/etc/netns/$name/nsswitch.conf"
     rmdir "/etc/netns/$name" 2>/dev/null || true
     rm -f "$health_dir/$name" "$health_dir/.$name".*
-    rm -f "$owned_dir/$name" "$ovpn_dir/$name.conf" "$ovpn_dir/$name.conf.tmp" \
+    rm -f "$owned_dir/$name" "$runs_dir/.used.$name" "$ovpn_dir/$name.conf" "$ovpn_dir/$name.conf.tmp" \
         "$tmp_dir/$name.dhcpcd.conf" "$tmp_dir/$name.lease" "$tmp_dir/$name.port"
 }
 

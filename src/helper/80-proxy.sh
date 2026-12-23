@@ -10,7 +10,17 @@ proxy_enabled() { systemctl -q is-enabled "nslanes-proxy@$1.socket" 2>/dev/null;
 # "stop" pauses the proxy: its socket keeps the port (so that no other local user can take it over while
 # programs still point at it), but connections are closed instead of bringing the tunnel back up
 proxy_pause()  { prepare_run_dir; : >"$paused_dir/$1"; systemctl stop "nslanes-proxy@$1.service" 2>/dev/null || true; }
-proxy_resume() { rm -f "$paused_dir/$1"; }
+proxy_resume() {
+    rm -f "$paused_dir/$1"
+    # one that only closes connections would go on with it for a while; the next connection starts it anew
+    ! proxy_closing "$1" || systemctl stop "nslanes-proxy@$1.service" 2>/dev/null || true
+}
+# proxy_closing TUNNEL – its service runs, but outside the tunnel
+proxy_closing() {
+    local pid
+    pid=$(systemctl show -P MainPID "nslanes-proxy@$1.service" 2>/dev/null) && (( ${pid:-0} )) &&
+        [[ $(readlink "/proc/$pid/ns/net") == "$(readlink /proc/1/ns/net)" ]]
+}
 
 # The first port from PROXY_PORT_BASE that no other tunnel has and nothing listens on
 proxy_free_port() {
@@ -73,20 +83,22 @@ proxy_off() {
 # ends after 5 minutes without one. When that is not possible (the tunnel cannot come up), systemd-socket-proxyd
 # stays in the main network and closes connections (its target does not exist) until 10 s pass without one.
 proxy_serve() {
-    local name=$1 proxyd_bin i pid marker
+    local name=$1 proxyd_bin i pid marker listener
     local drop=(setpriv --reuid="$nobody" --regid="$nobody" --clear-groups --no-new-privs --)
     local hide=(sh -c "$hide_sh" "$name" '' "$keep_sh")
     nscd_prepare
     proxyd_bin=$(proxyd) || die "systemd-socket-proxyd is not installed"
-    if [[ -n $settings_bad ]]; then
+    if [[ -z $(tunnel_type "$name") ]]; then
+        warn "the tunnel $name has no configuration any more – closing connections"
+    elif [[ -n $settings_bad ]]; then
         warn "the settings have an error – closing connections"    # which one has been said
     elif [[ -e $paused_dir/$name ]]; then
-        warn "the proxy is paused (the tunnel was stopped; nslanes start resumes it) – closing connections"
+        warn "the proxy is paused (the tunnel was stopped; nslanes --start resumes it) – closing connections"
     elif ! command -v microsocks >/dev/null; then
         warn "microsocks is not installed – closing connections"
     else
         lock "$name"
-        if bring_up "$name"; then
+        if bring_up "$name" proxy; then
             marker=$runs_dir/$name.$$
             : >"$marker"
             unlock
@@ -102,9 +114,12 @@ proxy_serve() {
                 fi
                 pid=$!    # ip netns exec, sh and setpriv exec, so this is microsocks itself
                 for (( i = 0; i < 100; i++ )); do
-                    # the listener must be this microsocks: a program in the tunnel could hold the port first
-                    # and would then receive everybody's proxy connections
-                    if [[ $(ss -N "$name" -Hltnp 'sport = :1080' 2>/dev/null) == *"pid=$pid,"* ]]; then
+                    # the listener must be nobody's, so microsocks: a program in the tunnel could hold the port first
+                    # and would then receive everybody's proxy connections. By the socket's owner: a process can
+                    # choose its name, which ss -p prints, so that it looks like any PID. (The cgroup, whose
+                    # name a user can choose too, comes after the owner.)
+                    listener=$(ss -N "$name" -Hltne 'src = 127.0.0.1:1080' 2>/dev/null) || listener=''
+                    if [[ ${listener%%cgroup:*} == *" uid:$nobody "* ]]; then
                         exec nsenter --net="/run/netns/$name" -- "${drop[@]}" "$proxyd_bin" --exit-idle-time=5min 127.0.0.1:1080
                     fi
                     kill -0 "$pid" 2>/dev/null || break
@@ -121,6 +136,8 @@ proxy_serve() {
             warn "$err – closing connections"
         fi
     fi
+    # 30 s at most: a program that tries again and again would keep it from ever trying the tunnel again
+    ( exec 3>&-; sleep 30; kill "$$" ) &
     exec "${drop[@]}" "$proxyd_bin" --exit-idle-time=10s "$run_dir/no-tunnel.sock"
 }
 

@@ -7,9 +7,9 @@ name: vm
 on:
   push:
     branches: [main]
-    paths: [nslanes, nslanes-helper, 'units/**', Makefile, '*.in', 'tests/vm/**', .github/workflows/vm.yml]
+    paths: ['src/**', 'units/**', Makefile, '*.in', 'tests/vm/**', .github/workflows/vm.yml]
   pull_request:
-    paths: [nslanes, nslanes-helper, 'units/**', Makefile, '*.in', 'tests/vm/**', .github/workflows/vm.yml]
+    paths: ['src/**', 'units/**', Makefile, '*.in', 'tests/vm/**', .github/workflows/vm.yml]
   schedule:
     - cron: '17 3 * * 1'
   workflow_dispatch:

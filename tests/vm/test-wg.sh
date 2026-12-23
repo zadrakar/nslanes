@@ -1,7 +1,8 @@
 #!/bin/bash
-# nslanes VM test of WireGuard tunnels (Debian, Ubuntu, Arch): a local WireGuard server in the VM's main network,
+# nslanes VM test of WireGuard tunnels: a local WireGuard server in the VM's main network,
 # tunnel "test" through it; proxy, -4/-6, pause, a namespace and interface of the same name, leftovers; tunnel
-# "wgx" with what providers' and wg-quick's configurations carry (PresharedKey, MTU, Endpoint by name, PostUp …)
+# "wgx" with what providers' and wg-quick's configurations carry (PresharedKey, MTU, Endpoint by name, PostUp …);
+# "held" started, stopped and made permanent with the options
 # shellcheck disable=SC1091    # /etc/os-release of the VM
 # output through a pipe to the second serial port: programs SELinux confines may write into a pipe,
 # not onto the port itself (the denial is not even logged)
@@ -43,11 +44,16 @@ soft_expect_T 'internet through the tunnel' '200.*rc=0' 'nslanes test curl -s -m
 expect_family '-4 blocks IPv6' '000.*rc=[1-9]' 'nslanes -4 test curl -s -m 5 -o /dev/null -w "%{http_code}\n" "http://[fd99::1]:8000/"'
 expect_family '-6 allows IPv6' '200.*rc=0' 'nslanes -6 test curl -s -m 5 -o /dev/null -w "%{http_code}\n" "http://[fd99::1]:8000/"'
 expect_family '-6 blocks IPv4' '000.*rc=[1-9]' 'nslanes -6 test curl -s -m 5 -o /dev/null -w "%{http_code}\n" http://10.99.0.1:8000/'
-sleep 5; expect 'on demand: down after the last program' inactive -- systemctl is-active nslanes@test
-expect_T 'proxy on' 'socks5://127\.0\.0\.1:1081.*rc=0' 'nslanes --proxy test on'
+T 'nslanes test true'
+sleep 4; expect 'on demand: still up a few seconds after the last program' '^active' -- systemctl is-active nslanes@test
+wait_for 25 is_down test
+expect 'on demand: down after the last program' '^inactive' -- systemctl is-active nslanes@test
+expect_T 'a command that does not exist' 'command not found: nosuchcommand.*rc=127' 'nslanes test nosuchcommand'
+expect 'does not start the tunnel' '^inactive' -- systemctl is-active nslanes@test
+expect_T 'proxy on' 'socks5h://127\.0\.0\.1:1081.*rc=0' 'nslanes --proxy test on'
 expect 'through the proxy' '200.*rc=0' -- curl -s -m 10 -o /dev/null -w "%{http_code}\n" -x socks5h://127.0.0.1:1081 http://10.99.0.1:8000/
 expect_T 'the proxy does not reach localhost of the tunnel' 'localhost rc=97.*::1 rc=97' 'nslanes test timeout 12 python3 -m http.server --bind 127.0.0.1 18080 >/dev/null 2>&1 & sleep 2; curl -s -m 5 -o /dev/null -w "%{http_code}\n" -x socks5h://127.0.0.1:1081 http://127.0.0.1:18080/; echo "proxy->tunnel localhost rc=$?"; curl -s -m 5 -o /dev/null -w "%{http_code} %{time_total}s\n" -x socks5h://127.0.0.1:1081 "http://[::1]:18080/"; echo "proxy->tunnel ::1 rc=$?"; wait'
-expect_T 'proxy active' '1081  active' 'nslanes --proxy'
+expect_T 'proxy active' '1081  in use' 'nslanes --proxy'
 expect_T 'stop: no network for its programs' 'after-stop curl rc=[1-9]' 'nslanes test sh -c "sleep 4; curl -s -m 3 -o /dev/null http://10.99.0.1:8000/; echo after-stop curl rc=\$?" & sleep 1; sudo -n /usr/local/libexec/nslanes-helper stop test; wait'
 expect_T 'up is not for the group' 'password is required.*rc=1' 'sudo -n /usr/local/libexec/nslanes-helper up test'
 echo '##### pause: stop keeps the proxy port, closes connections'
@@ -55,14 +61,88 @@ expect_T 'proxy paused' '1081  paused' 'nslanes --proxy'
 expect 'the paused proxy keeps its port' 'LISTEN.*127\.0\.0\.1:1081' -- ss -Hltn 'sport = :1081'
 expect 'the paused proxy closes connections' '000.*rc=[1-9]' -- curl -s -m 10 -o /dev/null -w "%{http_code} %{time_total}\n" -x socks5h://127.0.0.1:1081 http://10.99.0.1:8000/
 expect_T 'start' '\[rc=0' 'sudo -n /usr/local/libexec/nslanes-helper start test'
-expect_T 'proxy resumed' '1081  (listening|active)' 'nslanes --proxy'
+expect_T 'proxy resumed' '1081  (listening|in use)' 'nslanes --proxy'
 expect 'through the resumed proxy' '200.*rc=0' -- curl -s -m 10 -o /dev/null -w "%{http_code}\n" -x socks5h://127.0.0.1:1081 http://10.99.0.1:8000/
-echo '##### hijack: a program in the tunnel holds 1080 first'
+echo '##### many commands in a row with the proxy on: systemd must not refuse a start'
+expect_T '8 short commands' 'all 8.*rc=0' 'for i in 1 2 3 4 5 6 7 8; do nslanes test true || exit 1; done; echo all 8'
+expect_T '8 starts within seconds' 'all 8.*rc=0' 'for i in 1 2 3 4 5 6 7 8; do sudo -n /usr/local/libexec/nslanes-helper stop test && sudo -n /usr/local/libexec/nslanes-helper start test || exit 1; done; echo all 8'
+expect 'the proxy still works' '200.*rc=0' -- curl -s -m 10 -o /dev/null -w "%{http_code}\n" -x socks5h://127.0.0.1:1081 http://10.99.0.1:8000/
+echo '##### --start; a tunnel whose configuration is removed while it runs (both are looked at after the next section)'
+cp -p s.key wgsrv.key    # where wg_tunnel looks for it
+wg_tunnel held wgsrv 127.0.0.1:51820 10.99.0.8
+expect_T '--start' 'held is up until you stop it.*rc=0' 'nslanes --start held'
+held_at=$SECONDS
+wg_tunnel gone wgsrv 127.0.0.1:51820 10.99.0.10
+T 'setsid nslanes gone sleep 4 >/dev/null 2>&1 </dev/null & sleep 2'
+expect 'it runs' '^active' -- systemctl is-active nslanes@gone
+rm /etc/nslanes/tunnels/gone.conf
+echo '##### hijack: a program in the tunnel holds 1080 first, with a name that looks like microsocks in the output of ss -p'
+cat >/tmp/forge.py <<'EOF2'
+import os, socket, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 1080))
+s.listen()
+s.setblocking(False)
+name, got, end = "none", 0, time.time() + 12
+while time.time() < end:
+    for p in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            args = open(f"/proc/{p}/cmdline", "rb").read().split(b"\0")
+        except OSError:
+            continue
+        if b"microsocks" in args and b"1080" in args:
+            name = f'",pid={p},'
+            open("/proc/self/comm", "w").write(name)
+    try:
+        s.accept()
+        got += 1
+    except BlockingIOError:
+        pass
+print(f"named {name} accepted {got}")
+EOF2
 r systemctl stop nslanes-proxy@test.service
-expect_T 'a program on port 1080 gets no connections' 'hijack curl rc=97' 'nslanes test timeout 15 python3 -c "import socket,time; s=socket.socket(); s.bind((\"127.0.0.1\",1080)); s.listen(); time.sleep(15)" & sleep 2; curl -s -m 5 -o /dev/null -w "%{http_code}\n" -x socks5h://127.0.0.1:1081 http://10.99.0.1:8000/; echo "hijack curl rc=$?"; wait'
+expect_T 'a program on port 1080 gets no connections' 'hijack curl rc=97.*accepted 0' 'nslanes test timeout 15 python3 /tmp/forge.py & sleep 2; curl -s -m 5 -o /dev/null -w "%{http_code}\n" -x socks5h://127.0.0.1:1081 http://10.99.0.1:8000/; echo "hijack curl rc=$?"; wait'
 expect 'the proxy says why' 'did not start listening' -- journalctl -b --no-pager -o cat -u nslanes-proxy@test.service -g 'did not start'
 sleep 11
 expect 'the proxy works again' '200.*rc=0' -- curl -s -m 10 -o /dev/null -w "%{http_code}\n" -x socks5h://127.0.0.1:1081 http://10.99.0.1:8000/
+echo '##### by hand, permanent, stop'
+wait_for 25 is_down gone
+expect 'without its configuration: down after its program' '^inactive' -- systemctl is-active nslanes@gone
+expect 'and its namespace is gone' '!(^|[[:space:]])gone' -- ip netns list
+while (( SECONDS - held_at < 16 )); do sleep 1; done
+expect_T 'started by hand: up with nothing in it' 'held +wg +up +by hand' 'nslanes --status'
+T 'setsid nslanes held sleep 300 >/dev/null 2>&1 </dev/null & sleep 2'
+expect_T '--stop without a terminal ends nothing' 'in held runs: sleep.*--stop -y held.*rc=1' 'nslanes --stop held'
+expect 'it is still up' '^active' -- systemctl is-active nslanes@held
+expect_T '--permanent on' 'held is up and starts at every boot.*rc=0' 'nslanes --permanent held on'
+expect 'permanent' '^enabled' -- systemctl is-enabled nslanes@held
+expect_T '--permanent off' 'held no longer starts at boot; it stays up.*rc=0' 'nslanes --permanent held off'
+expect 'not permanent' '^disabled' -- systemctl is-enabled nslanes@held
+expect_T 'still up, by hand' 'held +wg +up +by hand .*sleep' 'nslanes --status'
+expect_T '--stop -y' 'held is down.*rc=0' 'nslanes --stop -y held'
+expect 'its program has ended' 'rc=1' -- pgrep -u tester -x sleep
+expect 'it is down' '^inactive' -- systemctl is-active nslanes@held
+T 'nslanes --start held'
+rm /etc/nslanes/tunnels/held.conf
+expect_T '--stop without its configuration' '\[rc=0' 'nslanes --stop held'
+expect 'it is down too' '^inactive' -- systemctl is-active nslanes@held
+echo '##### a mistyped key: refused, and shown nowhere'
+wg_tunnel badkey wgsrv 127.0.0.1:51820 10.99.0.9
+sed -i 's|^PrivateKey = .*|PrivateKey = NslanesTestSecret123|' /etc/nslanes/tunnels/badkey.conf
+expect_T 'a mistyped key' 'badkey did not start.*wg refuses it.*rc=1' 'nslanes badkey true'
+expect_T 'failed in the overview' 'badkey +wg +failed' 'nslanes --status'
+expect 'the reason is kept, without the key' '^[^N]*wg refuses it[^N]*rc=0' -- cat /run/nslanes/health/badkey.failed
+expect 'the key is not in the journal' '^0.\[rc' -- sh -c 'journalctl -b --no-pager -o cat | grep -c NslanesTestSecret'
+echo '##### a proxy whose tunnel does not start: tried once, connections are closed, the port stays'
+expect_T 'its proxy on' 'socks5h.*rc=0' 'nslanes --proxy badkey on'
+bad_port=$(sed -n 's/^ListenStream=.*://p' '/etc/systemd/system/nslanes-proxy@badkey.socket.d/port.conf')
+expect 'the connection is closed at once' '000 [0-4]\..*rc=[1-9]' -- curl -s -m 10 -o /dev/null -w "%{http_code} %{time_total}\n" -x "socks5h://127.0.0.1:$bad_port" http://10.99.0.1:8000/
+sleep 1
+expect 'one start only' '^1.\[rc' -- sh -c 'journalctl -b --no-pager -o cat -u nslanes-proxy@badkey.service | grep -c "^Start.*ed nslanes\|^Started"'
+expect 'the reason in the journal' 'wg refuses it.*closing connections' -- journalctl -b --no-pager -o cat -u nslanes-proxy@badkey.service
+expect_T 'its state' ':[0-9]+ no tunnel' 'nslanes --status'
+expect_T 'its proxy off' 'is off.*rc=0' 'nslanes --proxy badkey off'
 echo '##### umask'
 expect_T 'umask kept' '0077' 'umask 077; nslanes test sh -c umask'
 echo '##### foreign namespace and interface of the same name'
@@ -202,7 +282,6 @@ cp -p /root/nslanes.conf.ok /etc/nslanes/nslanes.conf
 pkill -u tester -x sleep
 
 echo '##### Address with its network, which AllowedIPs contains too; an administrator'"'"'s own file in /etc/netns; hosts: indented'
-cp -p s.key wgsrv.key    # where wg_tunnel looks for it
 wg_tunnel net wgsrv 127.0.0.1:51820 10.99.0.5 '10.99.0.0/24, 0.0.0.0/0'
 sed -i 's|^Address = .*|Address = 10.99.0.5/24|' /etc/nslanes/tunnels/net.conf
 mkdir -p /etc/netns/net; echo '10.99.0.1 own.nslanes.test' >/etc/netns/net/hosts
@@ -227,12 +306,26 @@ expect_T 'then it takes over' '\[rc=0' 'sudo -n /usr/local/libexec/nslanes-helpe
 expect 'the other is not permanent any more' '^disabled' -- systemctl is-enabled nslanes@grp-a
 expect 'nor up' '^inactive' -- systemctl is-active nslanes@grp-a
 T 'sudo -n /usr/local/libexec/nslanes-helper disable grp-b'
+expect 'permanent off leaves it up' '^active' -- systemctl is-active nslanes@grp-b
 cp -p /root/nslanes.conf.ok /etc/nslanes/nslanes.conf
 
 echo '##### a proxy switched on from a shell in a tunnel: the ports of the main network count'
 (setsid python3 -m http.server --bind 127.0.0.1 1082 >/dev/null 2>&1 &); sleep 1
 expect_T 'a port taken outside is skipped' '127\.0\.0\.1:1083.*rc=0' 'nslanes test nslanes --proxy wgx on'
 T 'nslanes --proxy wgx off'
+
+echo '##### an exclusive group: a proxy connection takes no tunnel down that was started by hand, a program does'
+echo 'EXCLUSIVE="grp"' >>/etc/nslanes/nslanes.conf
+T 'nslanes --start grp-b'
+T 'nslanes --proxy grp-a on'
+grp_port=$(sed -n 's/^ListenStream=.*://p' /etc/systemd/system/nslanes-proxy@grp-a.socket.d/port.conf)
+expect 'the proxy closes the connection' 'rc=[1-9]' -- curl -s -m 10 -o /dev/null -x "socks5h://127.0.0.1:$grp_port" http://10.99.0.1:8000/
+expect 'the other tunnel stays up' '^active' -- systemctl is-active nslanes@grp-b
+expect 'and the journal says why' 'grp-b is up' -- journalctl -b --no-pager -o cat -u nslanes-proxy@grp-a.service -g 'grp-b is up'
+expect_T 'a program takes it down and says so' 'grp-b went down: only one grp-.*rc=0' 'nslanes grp-a true'
+expect 'it is down' '^inactive' -- systemctl is-active nslanes@grp-b
+T 'nslanes --proxy grp-a off'
+cp -p /root/nslanes.conf.ok /etc/nslanes/nslanes.conf
 
 echo '##### standard error without a terminal: as it comes, also when nslanes is killed'
 # shellcheck disable=SC2016    # expanded by the tester's shell, up to the last of them
@@ -254,14 +347,14 @@ sleep 2
 T 'nslanes wgx sh -c "setsid sleep 14 >/dev/null 2>&1 </dev/null &"'
 expect 'the watcher runs' '(^|[^n])active.*rc=0' -- systemctl is-active nslanes-reap-wgx.service
 cp -a /root/src /root/src-new
-for f in nslanes nslanes-helper; do
+for f in src/client/90-main.sh src/helper/90-main.sh; do
     awk '/^# --- main/ { print "if false; then"; for (i = 0; i < 700; i++) print "touch /tmp/read-on"; print "fi" } { print }' \
         /root/src/$f >/root/src-new/$f
 done
 expect 'install over running scripts' 'installed nslanes 0.0.1.*rc=0' -- make -s -C /root/src-new install VERSION=0.0.1-vmtest
 wait "$run_pid"
 expect 'the running nslanes ended with its program' 'status 7' -- cat /tmp/install-run.log
-wait_for 20 sh -c '! systemctl -q is-active nslanes@wgx nslanes-reap-wgx.service'
+wait_for 40 sh -c '! systemctl -q is-active nslanes@wgx nslanes-reap-wgx.service'
 expect 'the running watcher took its tunnel down' inactive -- systemctl is-active nslanes@wgx
 expect 'nobody read on in the new version' 'rc=1' -- test -e /tmp/read-on
 expect 'back to the version under test' 'rc=0' -- make -s install -C /root/src VERSION=0.0.0-vmtest
@@ -278,7 +371,7 @@ echo '##### Makefile refuses a helper under a user-writable directory'
 expect 'make refuses a writable directory' 'not owned by root or is writable.*rc=2' -- make -s -C /root/src install VERSION=0.0.0-vmtest LIBEXECDIR=/home/tester/libexec
 expect 'nothing written there' 'rc=1' -- test -e /home/tester/libexec
 expect_T 'proxy off' 'proxy for test is off.*rc=0' 'nslanes --proxy test off'
-failed_units nslanes@clash.service
+failed_units nslanes@clash.service nslanes@badkey.service
 r pkgver microsocks
 r journalctl -b --no-pager -o cat -p warning -u 'nslanes*'
 denials

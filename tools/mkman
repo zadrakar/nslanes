@@ -1,7 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # mkman – the manual page nslanes(1) on standard output, generated from what documents nslanes already: the header
-# of nslanes (what --help prints), the keys of TUNNEL.link from the helper, nslanes.conf.example and man/tail.man.
+# of src/client/00-header.sh (--help prints a shorter text), the keys of TUNNEL.link from src/helper/60-link.sh,
+# nslanes.conf.example and man/tail.man.
 # VERSION=X.Y.Z: the version for the footer; the date is the one of its changelog section, else of the last commit.
 set -euo pipefail
 export LC_ALL=C

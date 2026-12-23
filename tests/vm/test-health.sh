@@ -48,6 +48,13 @@ r "$H" enable idle
 reaches 'an unused tunnel is ok at once (probed at start)' idle ok 6
 idle0=$(handshake idle)
 for t in plain half two keep dead move wrong; do r "$H" enable $t; done
+# as at boot without a network: the name of the endpoint is not known yet
+wg_tunnel late srv late.nslanes.test:51820 10.99.0.8
+r systemctl enable -q nslanes@late
+expect 'permanent: up without the address of its server' 'rc=0' -- timeout 30 systemctl start nslanes@late
+wait_for 10 grep -q 'cannot be resolved' $h/late
+expect 'and it says why it does not work' 'state=offline.*the name of the server cannot be resolved' -- cat $h/late
+echo '127.0.0.1 late.nslanes.test' >>/etc/hosts
 T 'nslanes plain ping -c 1 -W 2 10.99.0.1'
 reaches 'ok after traffic' plain ok 5
 reaches 'AllowedIPs in two halves' half ok 6
@@ -68,12 +75,14 @@ expect 'directory' '^750 root:nslanes' -- stat -c '%a %U:%G' $h
 expect 'not for others' 'Permission denied' -- setpriv --reuid=outsider --regid=outsider --init-groups cat $h/plain
 expect_T 'for the group' 'state=ok' "cat $h/plain"
 
-echo '##### the endpoint moves to another address'
+echo '##### the endpoint moves to another address; one whose name could not be resolved at first, as at boot, comes to life'
 reaches 'blocked from the start' move stale 32
 ip address add 127.0.0.2/8 dev lo    # otherwise the server answers from 127.0.0.1 and the client goes back there
 sed -i 's/^127\.0\.0\.1 vpn\.nslanes\.test/127.0.0.2 vpn.nslanes.test/' /etc/hosts
 reaches 'resolved again' move ok 100
 expect 'the journal says so' 'endpoint vpn\.nslanes\.test: [0-9.:]+ → 127\.0\.0\.2' -- journalctl -b --no-pager -o cat -u nslanes@move -g endpoint
+reaches 'the name can be resolved later' late ok 15
+expect 'the journal says so too' 'endpoint late\.nslanes\.test: [0-9.:]+' -- journalctl -b --no-pager -o cat -u nslanes@late -g endpoint
 block udp dport 51824; keep_blocked=$SECONDS
 
 echo '##### OpenVPN'
@@ -139,8 +148,9 @@ expect_T 'TERM: and works' '1 received' 'nslanes plain ping -c 1 -W 2 10.99.0.1'
 r kill -KILL "$(systemctl show -P MainPID nslanes@half)"
 sleep 3
 expect 'KILL: the unit fails' '^failed' -- systemctl is-active nslanes@half
+expect 'KILL: the reason' 'ended unexpectedly' -- cat $h/half.failed
 expect 'KILL: the tunnel is gone' '!half' -- ip netns list
-r "$H" stop two
+T "sudo -n $H stop two"
 expect 'stop: the file is gone' 'rc=1' -- test -e $h/two
 
 echo '##### idle for more than three minutes: probed, still ok'
@@ -160,7 +170,7 @@ expect_T 'the file of the ended watcher is old: up, not a word more' 'plain +wg 
 check 'and it is old' test $(( $(date +%s) - $(stat -c %Y $h/plain) )) -gt 90
 r kill -TERM "$(cat /root/server.pid)"
 reaches 'OpenVPN: the server is gone' ov connecting 95
-expect_T 'the overview says it' 'ov +ovpn +reconnect' nslanes
+expect_T 'the overview says it' 'ov +ovpn +connecting' nslanes
 reaches 'OpenVPN with mute 1: seen too' ovmute connecting 95
 ovpn_daemon /root/pki/server.conf /root/server.log
 reaches 'OpenVPN: connected again' ov ok 60
@@ -168,7 +178,7 @@ reaches 'idle: blocked' idle stale $(( 365 - (SECONDS - idle_blocked) ))
 r cat $h/idle
 
 echo '##### the clock is set back and forward: nothing is judged by it'
-r "$H" stop plain; r "$H" enable plain
+T "sudo -n $H stop plain"; r "$H" enable plain
 reaches 'started again: ok' plain ok 6
 r timedatectl set-ntp false
 date -s '-2 hours' >/dev/null; sleep 34

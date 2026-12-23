@@ -56,7 +56,7 @@ md5_before=$(md5sum /etc/resolv.conf) route_before=$(routes) host_before=$(</pro
 cp /etc/resolv.conf /root/resolv.before
 
 echo '##### overview'
-expect_T 'overview' 'bench +link +down +on demand.*rc=0' 'nslanes'
+expect_T 'overview' 'bench +port +down +on demand.*rc=0' 'nslanes'
 
 echo '##### case A: a device on the desk, in the subnet of the main network'
 expect_T 'static address' '10\.0\.2\.50/24.*rc=0' 'nslanes bench sh -c "ip -br addr; ip route; cat /etc/resolv.conf"'
@@ -82,8 +82,7 @@ soft_expect_T 'internet through the port' '200.*rc=0' 'nslanes xy curl -s -m 10 
 expect_T 'DHCP: the device on the desk' 'bench device.*rc=0' 'nslanes xy curl -s -m 5 http://10.0.2.100/'
 T 'nslanes -4 xy curl -s -m 10 -o /dev/null -w "%{http_code}\n" https://deb.debian.org/'
 echo '##### on demand: down once nothing runs in it (its own dhcpcd does not count)'
-# not only "not active": deactivating takes a tenth of a second
-wait_for 20 sh -c 'systemctl is-active nslanes@xy | grep -qxE "inactive|failed"'
+wait_for 30 is_down xy
 expect 'on demand: down with its dhcpcd' 'inactive' -- systemctl is-active nslanes@xy
 r journalctl -b --no-pager -o cat -u nslanes@xy
 r ls -A /run/dhcpcd
@@ -111,7 +110,7 @@ expect 'DHCP: ok with a lease' 'state=ok.*detail=lease 10\.0\.2\.' -- cat /run/n
 nsenter --net=/run/netns/xy ip link set "$p2" down
 wait_for 10 state_is xy nocable; sleep 5
 expect 'DHCP: no cable, still after 5 s' 'state=nocable' -- cat /run/nslanes/health/xy
-expect_T 'the overview says it' 'xy +link +no cable' 'nslanes'
+expect_T 'the overview says it' 'xy +port +no cable' 'nslanes'
 nsenter --net=/run/netns/xy ip link set "$p2" up
 wait_for 25 state_is xy ok
 expect 'DHCP: ok again with the cable' 'state=ok' -- cat /run/nslanes/health/xy
@@ -138,6 +137,16 @@ T "sudo -n $H stop bench"
 echo '##### no DHCP in the network: the start fails after 30 s, the port comes back'
 expect_T 'no DHCP: refused after 30 s' 'no lease from a DHCP server.*real.*0m(29|3[0-4]).*rc=1' 'time nslanes nodhcp true'
 expect 'no DHCP: the port is back' 'DOWN.*52:54:00:12:34:58.*rc=0' -- ip -br link show dev "$p3"
+expect_T 'no DHCP: failed in the overview' 'nodhcp +port +failed' 'nslanes --status'
+expect_T 'no DHCP: the reason is kept' 'no lease from a DHCP server.*rc=0' 'cat /run/nslanes/health/nodhcp.failed'
+echo '##### a permanent one comes up without a lease, as at boot'
+r systemctl enable -q nslanes@nodhcp
+expect 'permanent: up at once' 'rc=0' -- timeout 15 systemctl start nslanes@nodhcp
+wait_for 10 state_is nodhcp nolease
+expect_T 'permanent: and says that it has no lease' 'nodhcp +port +no lease +permanent' 'nslanes --status'
+T "sudo -n $H disable nodhcp"
+T "sudo -n $H stop nodhcp"
+expect 'permanent: the port is back' 'DOWN.*52:54:00:12:34:58.*rc=0' -- ip -br link show dev "$p3"
 
 echo '##### refused'
 expect_T "refused: the main network's port" 'is in use by the main network.*rc=1' 'nslanes mainport true'
@@ -174,6 +183,7 @@ printf '# shared with the main network\nDEVICE=%s\nDHCP=yes\n' "$p2" >$t/shared.
 chmod 600 $t/mark.link $t/shared.link
 # where dhcp-check.py stops reading: from here on the main network's own DHCP client uses the port too
 T 'nslanes mark curl -s -m 5 -o /dev/null -w "%{http_code}\n" http://10.0.2.100/'
+T "sudo -n $H stop mark"    # not only after 10 s
 expect_T 'port is not for the group' 'password is required.*rc=1' "sudo -n $H port shared share"    # not in the group's rule: an administrator decides
 expect_T '--port asks for a password' 'password is required.*rc=1' 'nslanes --port shared share'    # sudo asks for a password, there is no terminal
 nm=
@@ -214,7 +224,7 @@ if [[ -n $nm ]]; then
     r nmcli -t -f DEVICE,STATE device
     r ip -br address show dev "$p2"
     T 'nslanes xy true'             # only for nslanes again
-    sleep 3                         # until the watcher has taken xy down
+    T "sudo -n $H stop xy"          # not only after 10 s
     echo '[main]' >>/etc/NetworkManager/conf.d/90-nslanes.conf
     expect 'a file with more in it is refused' 'more than the list of ports.*rc=125' -- adm "$H" port shared share    # more than nslanes' list in its file: refused, nothing changed
     r cat $t/shared.link

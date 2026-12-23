@@ -92,20 +92,34 @@ wg_read() {
     (( ${#addrs[@]} )) || die "$label: Address is missing"
 }
 
+# wg_configure TUNNEL – keys, peers and endpoints. What wg says is never shown as it is: it quotes the line it does not
+# understand, which may be a key. A server whose name cannot be resolved: a permanent tunnel comes up without the
+# address (at boot the network may come later), the watcher finds it.
+wg_configure() {
+    local name=$1 conf=$conf_dir/$1.conf msg
+    export WG_ENDPOINT_RESOLUTION_RETRIES=2
+    ! wg setconf "wg-$name" <(wg-quick strip "$conf" 2>/dev/null) 2>/dev/null || return 0
+    msg=$(wg setconf "wg-$name" <(wg-quick strip "$conf" 2>/dev/null |
+        sed -E '/^[[:space:]]*Endpoint[[:space:]]*=[[:space:]]*(\[|[0-9.]+:)/I!{/^[[:space:]]*Endpoint[[:space:]]*=/Id}') 2>&1) ||
+        { msg=${msg%%\`*}; die "$conf: wg refuses it: ${msg%: } – where is not shown, it may be a key"; }
+    is_permanent "$name" || die "the name of the server (Endpoint in $conf) cannot be resolved – is this machine online?"
+    warn "$name: the name of the server cannot be resolved yet"
+}
+
 wg_up() {
     local name=$1 conf=$conf_dir/$1.conf iface=wg-$1 routes a cidr d search=()
     wg_read "$conf" "$conf"
 
     ns_create "$name"
     ip link add "$iface" type wireguard
-    wg setconf "$iface" <(wg-quick strip "$conf")
+    wg_configure "$name"
     routes=$(wg show "$iface" allowed-ips | cut -f2- | tr -s ' \t' '\n\n')
     ip link set "$iface" netns "/run/netns/$name"    # a path: a bare name of digits would also be taken as a PID
     for a in "${addrs[@]}"; do
-        ip -n "$name" address add "$a" dev "$iface"
+        ip -n "$name" address add "$a" dev "$iface" || die "$conf: the address $a was refused"
     done
     if (( ${#mtu[@]} )); then
-        ip -n "$name" link set "$iface" mtu "${mtu[0]}"
+        ip -n "$name" link set "$iface" mtu "${mtu[0]}" || die "$conf: the MTU ${mtu[0]} was refused"
     fi
     ip -n "$name" link set "$iface" up
     # Routes from AllowedIPs (0.0.0.0/0 and ::/0 = default route), as wg-quick does: not where one through the tunnel is

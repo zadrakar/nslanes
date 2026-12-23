@@ -9,12 +9,15 @@ nslanes proton-nl                     # a shell; whatever you start from it goes
 nslanes -4 warp curl https://…        # this program uses only IPv4 (-6: only IPv6)
 nslanes --proxy warp on               # a SOCKS5 proxy into warp on 127.0.0.1, for programs that stay outside
 nslanes lab firefox                   # only the device on the desk's cable (a network port, see below)
-nslanes                               # live overview of the tunnels; Enter on one offers its actions
+nslanes                               # the menu: all tunnels, their state and what can be done with them
 ```
 
 Tunnels are WireGuard (wg-quick configuration files) or OpenVPN (`.ovpn` files), as providers export them – or a
 network port of the machine: programs in it then reach only what is on that cable, which the rest of the system
 does not see.
+
+New here: [Quick start](#quick-start), then [Usage](#usage). How it is built and what it does not protect from:
+[How it works](#how-it-works), [Security notes](#security-notes), [Limits](#limits).
 
 ## Why it exists
 
@@ -30,8 +33,8 @@ everything else to the user (dadevel/wg-netns, namespaced-openvpn).
   there – it coexists with Tailscale, other WireGuard tunnels and Docker.
 - **Kill switch by construction:** the namespace contains only `lo` and the tunnel device; the encrypted
   socket stays outside. A tunnel that goes down leaves its programs without any network.
-- **Several tunnels at once,** chosen per program. Tunnels **on demand** (up with the first program, down after
-  the last one, also waiting for processes that linger) or **permanent**.
+- **Several tunnels at once,** chosen per program. Tunnels come up **on demand** (with the first program, down
+  after the last one, also waiting for processes that linger), **by hand** or **permanently**.
 - **A SOCKS5 proxy per tunnel** on localhost for programs that must stay in the main network or use several
   tunnels at once. It brings an on-demand tunnel up at the first connection (socket activation) and lets it
   go down when idle.
@@ -40,7 +43,8 @@ everything else to the user (dadevel/wg-netns, namespaced-openvpn).
 - **Exclusive groups** for providers that allow one connection per account (free Proton).
 - **Firefox integration:** its own profile in the tunnel, guarded against running in two places (otherwise a
   new window could open in an instance outside the tunnel).
-- **A live terminal menu** with the state of every tunnel, its programs and proxy.
+- **A live terminal menu** with the state of every tunnel, its programs and proxy – and it says when a tunnel is up
+  but its server does not answer.
 - **WireGuard and OpenVPN** behave the same: same commands, kill switch, proxy, `-4`/`-6`. OpenVPN
   configurations are reduced to an allowlist of directives first, so a downloaded file cannot run commands
   as root or change the main network's DNS.
@@ -57,8 +61,11 @@ git clone https://github.com/zadrakar/nslanes && cd nslanes
 sudo make install                                   # to /usr/local (an AUR package is planned)
 sudo usermod -aG nslanes "$USER"                    # then log in again (a reboot is simplest)
 sudo install -m 600 ~/Downloads/NL-FREE-1.conf /etc/nslanes/tunnels/proton-nl.conf
-nslanes proton-nl curl https://ipinfo.io
+nslanes proton-nl curl https://ipinfo.io            # the VPN's address, not yours
+nslanes                                             # the menu
 ```
+
+The file name is the tunnel's name; nothing else has to be set up or started.
 
 ### Requirements
 
@@ -85,7 +92,8 @@ not tested.
 ### Tunnels
 
 A tunnel is a file in `/etc/nslanes/tunnels/` (root, mode 600): `NAME.conf` for WireGuard, `NAME.ovpn` for
-OpenVPN or `NAME.link` for a network port – one of them per name. A name has at most 12 characters: lowercase letters, digits and dashes.
+OpenVPN or `NAME.link` for a network port – one of them per name. A name has at most 12 characters: lowercase
+letters, digits and dashes. nslanes says so when it finds a file with another name.
 
 - **WireGuard** (`NAME.conf`, wg-quick format): `Address`, `DNS` and `MTU` are used; `PreUp`, `PostUp`,
   `Table` and similar wg-quick extensions are ignored.
@@ -115,34 +123,57 @@ sudoedit /etc/nslanes/tunnels/proton-no.auth      # line 1 the user name, line 2
 ## Usage
 
 ```bash
-nslanes                                 # live list of the tunnels (in a pipe: a plain overview)
+nslanes                                 # the menu (without a terminal: the same as --status)
 nslanes TUNNEL                          # a shell in the tunnel (NSLANES_TUNNEL says which one)
 nslanes TUNNEL COMMAND …                # a command in the tunnel, arguments unchanged
 nslanes TUNNEL firefox …                # Firefox with the profile "nslanes"
 nslanes -4|-6 TUNNEL …                  # the program uses only IPv4 / only IPv6 (NSLANES_IP=4 or 6; also
                                         # --ipv4, --ipv6)
-nslanes --proxy                         # the proxies that are on, with their ports and state
+
+nslanes --status                        # the tunnels, their state, mode, proxy and your programs
+nslanes --start TUNNEL                  # bring it up until you stop it
+nslanes --stop [-y] TUNNEL              # end your programs in it (-y: without asking) and take it down
+nslanes --permanent TUNNEL on|off       # up now and after every boot
+nslanes --proxy [TUNNEL]                # the proxies that are on, with their ports and state
 nslanes --proxy TUNNEL on|off           # a SOCKS5 proxy into the tunnel on 127.0.0.1:PORT
 nslanes --port                          # network ports: only for nslanes, or shared with the main network
 nslanes --port TUNNEL keep|share        # switch that (asks for your sudo password)
-nslanes --list                          # the names of the tunnels
+nslanes --list                          # the names of the tunnels, for scripts
 nslanes --version                       # versions, and whether -4/-6 work here
-man nslanes                             # the same and more
+nslanes --help                          # this list; man nslanes has the details
+
 nslanes warp curl -s https://www.cloudflare.com/cdn-cgi/trace    # check: warp=on
 ```
 
-- **The menu** (`nslanes` in a terminal) shows each tunnel's type (wg / ovpn / link), state (below),
-  mode (permanent / on demand), proxy and the programs running in it, under column headings, refreshed every
-  2 s; VPN tunnels come first and network ports after them, each in its own colour. Enter on a tunnel offers
-  what makes sense now: *start* / *stop* (stopping takes the network away from its programs), *stop+end* and
-  *end* (end the programs: TERM, after 5 s KILL), *permanent* / *on-demand*, *proxy-on* / *proxy-off*,
-  *share port* / *keep port* (network ports, below; asks for your sudo password), *shell*, *firefox*.
-- **State:** *up*, *down* or *failed* – and when a running tunnel has a problem, the problem: *no reply* (the VPN
-  server does not answer), *offline* (this machine has no network), *starting*, *reconnect* (OpenVPN), *no lease*,
-  *no cable* (network ports). The menu of the tunnel says more, e.g. how old the last WireGuard handshake is. See [Tunnel health](#tunnel-health).
-- **On demand or permanent:** an on-demand tunnel comes up with the first program and goes down once nothing
-  runs in it; a short-lived unit `nslanes-reap-TUNNEL` waits for processes that end later (Firefox). A
-  permanent tunnel (*permanent* in the menu, or `systemctl enable nslanes@TUNNEL`) runs from boot.
+- **The menu** (`nslanes` in a terminal) lists the tunnels, VPN tunnels first and network ports after them, refreshed
+  every 2 s. Select one with ↑↓ and Enter, or with its number: its own screen shows how it does, what runs in it and
+  always the same actions – *Shell*, *Firefox*, *Start*, *Stop*, *Permanent*, *Proxy* and, for a network port,
+  *Share port*. You stay there until Esc, ← or q. Ctrl+C cancels a start that takes long, and leaves the menu
+  otherwise. *Stop* asks before it ends programs.
+- **When a tunnel is up** (column MODE):
+  - *on demand*, the default: it comes up with the first program or proxy connection and goes down about 10 seconds
+    after the last program has ended – also one that lives on in the background;
+  - *by hand* (*Start* in the menu, `--start`): it stays up, also with nothing in it, until you stop it;
+  - *permanent*: up now and after every boot. When there is no network at boot, it comes up all the same and connects
+    later. Switching *permanent* off changes only the next boot: a running tunnel stays up until you stop it.
+- **Stopping** (`--stop`, *Stop*) ends your programs in the tunnel first: they get a signal to end, and what still runs
+  after 10 s is killed if you agree (with `-y` without asking). Without a terminal to ask on, `--stop` refuses while
+  programs run. Programs of other users are not shown; they lose the network. The tunnel's proxy pauses
+  ([Proxy](#proxy)).
+- **State** (column STATE):
+
+  | STATE | Meaning |
+  |---|---|
+  | *up*, *down*, *starting*, *stopping* | as they say |
+  | *no reply* | it is up, but the VPN server does not answer |
+  | *connecting* | OpenVPN is connecting, or connecting again |
+  | *offline* | this machine has no network, no way to the server, or cannot resolve its name |
+  | *no lease*, *no cable* | network ports |
+  | *failed* | it could not start, or ended by itself |
+  | *2 files* | several configurations have this name: keep one |
+
+  The tunnel's screen in the menu says more: the age of the last WireGuard handshake, or why a tunnel failed. See
+  [Tunnel health](#tunnel-health).
 - **Firefox:** without a profile argument nslanes adds `-P nslanes` and creates that profile on first use.
   `NSLANES_FIREFOX_PROFILE=default-release` takes your normal profile into the tunnel instead; `-P NAME` or
   `--profile PATH` are respected. Every profile is checked: when it already runs elsewhere (outside any tunnel,
@@ -158,8 +189,10 @@ nslanes warp curl -s https://www.cloudflare.com/cdn-cgi/trace    # check: warp=o
   it (they still go only through the tunnel).
   It needs x86_64 or aarch64, util-linux ≥ 2.40 (`setpriv --seccomp-filter`), seccomp in the kernel, and
   permission to bind-mount over `/etc/resolv.conf` in the namespace. The helper tests all that in a
-  throwaway namespace (a success counts until the next boot); where it fails, `-4`/`-6` are refused with the reason and everything else works.
-- Started without a terminal (a launcher, a panel), errors show up as notifications.
+  throwaway namespace (a success counts until the next boot); where it fails, `-4`/`-6` are refused with the reason
+  and everything else works.
+- **Errors:** started without any terminal (a launcher, a panel), errors show up as notifications. A command that does
+  not exist ends with status 127 before the tunnel starts; all exit statuses are in `man nslanes`.
 
 ## Proxy
 
@@ -168,11 +201,14 @@ spreading downloads over several VPNs gets each tunnel as a SOCKS5 proxy. A proc
 namespace only, which is why it takes proxies.
 
 ```bash
-nslanes --proxy warp on        # proxy for warp: socks5://127.0.0.1:1081
-nslanes --proxy                # warp  socks5://127.0.0.1:1081  listening
+nslanes --proxy warp on        # proxy for warp: socks5h://127.0.0.1:1081
+nslanes --proxy                # warp  socks5h://127.0.0.1:1081  listening
 curl -x socks5h://127.0.0.1:1081 https://www.cloudflare.com/cdn-cgi/trace    # warp=on
 nslanes --proxy warp off
 ```
+
+`socks5h` means that the proxy looks names up, through the tunnel. A program that knows only "SOCKS5" often has a
+setting for that (Firefox: *Proxy DNS when using SOCKS v5*); otherwise it asks for names outside the tunnel.
 
 - **How:** the first *on* picks a free port (from 1081) and keeps it in
   `/etc/systemd/system/nslanes-proxy@TUNNEL.socket.d/port.conf`, also after *off*. Systemd listens on
@@ -182,15 +218,19 @@ nslanes --proxy warp off
   connections from the socket still listening in the main network. No veth, NAT or firewall rule in the main
   network.
 - **Up and down:** five minutes after the last connection the proxy ends and an on-demand tunnel goes down;
-  the next connection brings it up again. *on* lasts across reboots. *stop* pauses the proxy too (otherwise
-  its next connection would bring the tunnel straight back): its port stays taken, connections are closed,
-  and *start* or a reboot resumes it.
+  the next connection brings it up again. *on* lasts across reboots. Stopping the tunnel pauses the proxy too
+  (otherwise its next connection would bring the tunnel straight back): its port stays taken, connections are closed,
+  and `--start`, `--permanent TUNNEL on`, `--proxy TUNNEL on` or a reboot resumes it.
+- **State:** *listening* (no connection now), *in use*, *paused*, *no tunnel* (the tunnel could not come up, connections
+  are closed), *failed* (systemd could not listen on its port, perhaps another program has it).
 - **Kill switch:** microsocks runs in the namespace, so it has no way out when the tunnel is down. It
   resolves names through the tunnel's DNS – let the client send names (`socks5h://` in curl).
-- **When the tunnel cannot come up** (another tunnel of its exclusive group is in use), the proxy closes
-  connections at once, so the program tries another proxy; after 10 s without a connection it tries again.
+- **When the tunnel cannot come up** (or another one of its [exclusive group](#settings) is up), the proxy closes
+  connections at once, so the program tries another proxy; after 10 s without a connection, or 30 s at
+  most, it tries again.
 - **Who can use it:** any program of any local user (127.0.0.1, no password); nothing outside the machine.
-  A connection to it may also switch an idle tunnel of the same exclusive group, as `nslanes TUNNEL` does.
+  A connection to it may also take down an unused on-demand tunnel of the same exclusive group, but never one that is
+  permanent or was started by hand.
 
 ## Settings
 
@@ -202,8 +242,10 @@ EXCLUSIVE="proton"      # tunnels proton-* run one at a time (free Proton allows
 PROXY_PORT_BASE=1081    # the first port tried for a new proxy
 ```
 
-With `EXCLUSIVE`, starting `proton-pl` takes a running `proton-nl` down – or is refused while programs run in
-it. Making one permanent makes the others of the group on demand.
+With `EXCLUSIVE`, starting `proton-pl` takes a running `proton-nl` down and says so – or is refused while programs or
+the proxy use it. This also holds for a `proton-nl` that is permanent or was started by hand; only a mere proxy
+connection leaves those alone. A permanent one taken down this way comes back at the next boot, or when something
+starts it. Making one permanent makes the others of the group not permanent.
 
 ## How it works
 
@@ -213,6 +255,13 @@ it. Making one permanent makes the others of the group on demand.
   encrypted packets take the normal way (Wi-Fi roaming included), but programs in the namespace see only the
   tunnel. Routes come from `AllowedIPs`, like wg-quick.
   The helper stays and watches the tunnel ([Tunnel health](#tunnel-health)).
+- **Going down:** a short-lived unit `nslanes-reap-TUNNEL` takes an on-demand tunnel down once nothing has run
+  in it for 10 s, so that a script with many short commands does not start it anew for each. A tunnel started by hand
+  has a mark in `/run/nslanes/held`, a permanent one is an enabled `nslanes@TUNNEL.service`.
+- **Permanent tunnels** report ready to systemd before they are connected (OpenVPN, DHCP), and a WireGuard server whose
+  name cannot be resolved yet gets its address later: at boot the network may come late, and a failed unit would stay
+  down. A program that starts such a tunnel waits for the connection, at most 30 s; when the tunnel is up
+  already and still connecting, nslanes only says so.
 - **OpenVPN** works the same way: `openvpn` runs in the main network for the life of the tunnel (a child of
   the helper, in the same unit) and creates its tun device `ov-TUNNEL` there; its up script – the helper
   again – moves the device into the namespace, gives it the pushed address (IPv4 and IPv6) and MTU, default
@@ -221,9 +270,9 @@ it. Making one permanent makes the others of the group on demand.
   device and the tunnel has no network for about a second. Nothing leaks either way – the namespace has no
   other way out. Data channel offload is off (`--disable-dco`). OpenVPN reconnects by itself when the network
   drops; when it ends (a refused password, a fatal error, killed), the unit fails, the namespace is removed
-  and the tunnel shows as *failed* – it is not restarted automatically, not even a permanent one; *start*
+  and the tunnel shows as *failed* – it is not restarted automatically, not even a permanent one; starting it
   tries again. A server that does not answer at all fails the start after systemd's start timeout (90 s by
-  default).
+  default); a permanent tunnel goes on trying instead.
 - **Network ports** (`NAME.link`): the helper moves the port itself into the namespace and sets its static
   addresses, or runs `dhcpcd` there for the life of the tunnel (a child of the helper, with its own
   `/run/dhcpcd` and the helper as its script, which writes the DNS servers and reports ready at the first
@@ -242,7 +291,8 @@ it. Making one permanent makes the others of the group on demand.
 - **nscd:** a name service cache is asked through a Unix socket, which a network namespace does not separate. Programs
   in a tunnel (and its proxy) get an empty directory over `/run/nscd`, so their lookups use the tunnel's DNS.
 - **Files at run time** live in `/run/nslanes/`: markers of running programs and of the namespaces nslanes
-  created and a lock (readable by root only), paused proxies, the `-4/-6` files and the self-test result.
+  created and the locks (readable by root only), paused proxies, tunnels started by hand, their health and why they
+  failed, the `-4/-6` files and the self-test result.
 
 | Installed file | What it does |
 |---|---|
@@ -258,7 +308,8 @@ it. Making one permanent makes the others of the group on demand.
 ## Tunnel health
 
 An active unit does not mean that the VPN server answers. The main process of `nslanes@TUNNEL.service` watches the
-tunnel and writes how it does into `/run/nslanes/health/TUNNEL` (readable by the group `nslanes`; `systemctl status` shows only the state):
+tunnel and writes how it does into `/run/nslanes/health/TUNNEL` (readable by the group `nslanes`; `systemctl status`
+shows only the state). Why a tunnel failed is in `TUNNEL.failed` there, until its next start.
 
 - **WireGuard:** the age of the last handshake. An idle tunnel sends nothing, so it looks the same as a dead one; the
   watcher then sends one empty packet (by switching the peer's `persistent-keepalive` on and off), at most every
@@ -271,7 +322,7 @@ tunnel and writes how it does into `/run/nslanes/health/TUNNEL` (readable by the
 - **OpenVPN** reconnects by itself; the state follows its log.
 - **Network ports:** the cable and, with DHCP, the lease.
 
-Stop a tunnel, never kill the main process of its unit: death by a signal fails the unit and takes the tunnel down.
+Stop a tunnel, never kill the main process of its unit: that can fail the unit and take the tunnel down.
 
 ## OpenVPN configurations
 
@@ -290,6 +341,7 @@ line from what is allowed: the directives a client needs to connect (`client`, `
 - Every line of the copy is short and free of control characters, and inside a key block only PEM, base64
   and hex lines are kept: OpenVPN reads a block in pieces of 255 bytes, so the end of a long line there would
   otherwise count as a directive of its own.
+- What the server pushes cannot raise `verb` either (`--pull-filter`): OpenVPN would log the session's keys.
 - The helper adds what it needs itself: its own device, `--script-security 2` for its own up script only,
   `--ifconfig-noexec`, `--route-noexec`, `--nobind` (OpenVPN never listens in the main network),
   `--auth-retry none` (a refused password ends the tunnel instead of asking or retrying), and
@@ -340,7 +392,7 @@ DHCP=yes                     # address, gateway and DNS from the network's DHCP 
     trust: plug in a desk device while no tunnel runs and the main network configures itself from it. Another
     tunnel on the same port without `SHARE=yes` refuses the port while the main network has it.
 
-  `nslanes --port TUNNEL keep|share` (*keep port* / *share port* in the menu) switches between them: it sets
+  `nslanes --port TUNNEL keep|share` (*Share port* in the menu) switches between them: it sets
   `SHARE=` in the tunnel's file and, with NetworkManager, keeps the port in or out of
   `/etc/NetworkManager/conf.d/90-nslanes.conf` and reloads NetworkManager. It asks for your sudo password – the
   group's sudoers rule does not cover it, an administrator decides. By hand, or for other network managers:
@@ -359,7 +411,8 @@ DHCP=yes                     # address, gateway and DNS from the network's DHCP 
   nslanes' own script: dhcpcd sets the address and routes, the DNS servers go only into the tunnel's
   `resolv.conf`; dhcpcd's usual hooks, which would change the main network's DNS or the hostname, do not run.
   It sends no host name and no vendor class (which would tell its version and the kernel's). DHCP gives IPv4;
-  IPv6 addresses come from router advertisements. Without a lease within 30 s the start fails.
+  IPv6 addresses come from router advertisements. Without a lease within 30 s the start fails; a permanent tunnel
+  stays up and takes the lease when it comes.
 - **Down:** the port goes back to the main network without addresses, down and with its MTU.
 - **Without the cable** programs in the tunnel have no network; with DHCP the tunnel takes a lease again when
   the cable returns. A USB adapter unplugged while the tunnel runs is not taken back by itself: stop and start
@@ -372,6 +425,10 @@ DHCP=yes                     # address, gateway and DNS from the network's DHCP 
 
 - **Membership of the group `nslanes` is control over all tunnels:** a member can start and stop any tunnel
   (cutting other users' programs off) and open proxies that every local user can use.
+- **A host firewall does not protect programs that listen in a tunnel.** The namespace has no firewall of its own, and
+  the rules of the main network do not apply there: whoever reaches the tunnel's address – the VPN provider, perhaps
+  its other customers, everybody on the cable of a network port – reaches a server a program in the tunnel opens on all
+  addresses. Bind such servers to `127.0.0.1`.
 - A network port tunnel takes its port away from the main network while it runs; only ports that root
   configured in `/etc/nslanes/tunnels` can be taken. Whether the main network may use a port while no tunnel
   has it (`nslanes --port`) is an administrator's decision: it needs sudo with a password, outside the group's
@@ -380,13 +437,14 @@ DHCP=yes                     # address, gateway and DNS from the network's DHCP 
   `BASH_ENV` from the environment), and its state lives in private, non-executable tmpfs in the tunnel.
 - The overview shows only your own programs in a tunnel: `ip netns pids` lists processes you may inspect. Whether
   another user's program runs there you learn when a tunnel is refused as being in use.
-- Members can read the health of every tunnel: the VPN server's address and when it last answered.
+- Members can read the health of every tunnel: the VPN server's address, when it last answered, why a start failed.
 - The proxy is open to every local user (127.0.0.1, no password). It can reach the internet through the
   tunnel only: an nftables table inside the tunnel's namespace stops the proxy (uid `nobody`) from reaching
   the namespace's own addresses, so services that programs in the tunnel bind to localhost stay private.
 - While the proxy is on, its port is held by systemd even when the tunnel is stopped, so no other local user
   can take it over. After *off* the port is free; point programs elsewhere before switching a proxy off.
-  Inside the tunnel the proxy refuses to start when a program there already listens on its port 1080.
+  Inside the tunnel the proxy refuses to start when a program there already listens on its port 1080: only a listener
+  that belongs to `nobody` gets the connections, whatever a process calls itself.
 - The helper never runs a program as root, accepts only configured tunnel names, takes no paths or
   environment from the caller, and refuses its unit-only subcommands outside their own systemd units.
   It never removes a network namespace or interface of a tunnel's name that it did not create.
@@ -410,14 +468,20 @@ Report vulnerabilities privately – see [SECURITY.md](SECURITY.md).
   resolve, or (a replaced `nsswitch.conf` with `resolve` or `mdns`) be asked outside the tunnel. The same holds for nscd's
   socket when `/run/nscd` itself is removed and created again. It does not do so in a mount namespace a program makes
   itself (sandboxes), nor once the tunnel has gone down: a program that lives on then has no network, but names may be
-  asked through systemd-resolved outside the tunnel. End such programs (*stop+end* in the menu).
+  asked through systemd-resolved outside the tunnel. `nslanes --stop` ends your programs for this reason; do not use
+  `systemctl stop` while some run.
 - Without a terminal on standard error it goes through a pipe: with `2>&1` its lines and those of standard output may
   swap places.
+- A tunnel that is permanent or was started by hand stays up when its configuration is removed (an on-demand one goes
+  down after its last program). It is no longer listed, but `nslanes --stop TUNNEL` still takes it down, without ending
+  its programs first; `--permanent TUNNEL off` keeps a permanent one
+  from failing at every boot.
 - Systemd is required; there is no rootless mode.
 
 ## Debugging
 
 ```bash
+nslanes --status                         # the tunnel's screen in the menu says why it failed
 systemctl status nslanes@warp nslanes-proxy@warp.socket nslanes-proxy@warp
 journalctl -u nslanes@warp -u nslanes-proxy@warp -u nslanes-reap-warp
 sudo ip netns exec warp wg show
@@ -426,6 +490,9 @@ sudo ip -n proton-no address show ov-proton-no
 journalctl -u nslanes@lab                # a network port: dhcpcd's log, refusals
 sudo ip -n lab address show
 ```
+
+The first connection after a minute or so of silence hangs for 10–20 s: a router on the way, or the server, has
+forgotten the idle WireGuard tunnel. `PersistentKeepalive = 25` under `[Peer]` in the tunnel's configuration keeps it alive.
 
 In OpenVPN's log, `sitnl_send: rtnl: generic error (-101): Network is unreachable` is harmless when the main
 network has no IPv6 route: OpenVPN looks for a default gateway it does not need here (routes are not
@@ -443,11 +510,18 @@ sudo mount --bind / /mnt && sudo chcon "$(matchpathcon -n /sys)" /mnt/sys; sudo 
 ## Uninstall
 
 ```bash
-sudo make uninstall      # keeps /etc/nslanes, proxy ports and the group
+sudo make uninstall      # stop tunnels and proxies first; keeps /etc/nslanes, proxy ports and the group
 ```
 
 Then, if wanted: `sudo rm -r /etc/nslanes /etc/systemd/system/nslanes-proxy@*.socket.d`,
 `sudo groupdel nslanes`.
+
+## Source
+
+The two programs are in parts, `src/client/*.sh` (the user command) and `src/helper/*.sh` (the root part). `make
+install` puts each together into one file, in the order of the names; the parts alone do not run. The text at the top of
+`src/client/00-header.sh` is also the manual page. `make check` runs ShellCheck and the tests that need neither root nor
+a tunnel; the [VM tests](tests/vm/README.md) try the real thing on six distributions.
 
 ## Releasing
 

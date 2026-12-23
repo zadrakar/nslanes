@@ -64,6 +64,8 @@ wait_for() {
     done
     echo "after $(( SECONDS - start ))s: $*"
 }
+# is_down TUNNEL – its unit has ended (not only "not active": deactivating takes a moment)
+is_down() { systemctl is-active "nslanes@$1" | grep -qxE 'inactive|failed'; }
 # failed_units ALLOWED… – only these tunnels may have failed
 failed_units() {
     local u bad=()

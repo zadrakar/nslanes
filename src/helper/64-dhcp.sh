@@ -30,6 +30,8 @@ EOF
             -e "NSLANES_NOTIFY_SOCKET=${NOTIFY_SOCKET:-}" "$dev" </dev/null 2>&1
     }
     pid=$DHCPCD_PID
+    ! is_permanent "$name" || start=''    # up at once, the lease comes when it comes
+    ready_early "$name"
     exec {fd}<&"${DHCPCD[0]}"
     # From here on the unit's ExecStopPost cleans up, once dhcpcd has ended: on stop this process forwards the
     # signal and waits, because dhcpcd's last calls of its script must still find it. (The EXIT trap of "up" would
@@ -46,7 +48,7 @@ EOF
             last=$line
             [[ $line != nslanes:* ]] || printf '%s\n' "$line" >&2
         elif (( $? > 128 )); then
-            if [[ -z $reason && ! -e $lease ]] && (( up_now - start >= 30 )); then
+            if [[ -n $start && -z $reason && ! -e $lease ]] && (( up_now - start >= 30 )); then
                 reason="no lease from a DHCP server on $dev within 30 s (is the cable plugged in, does that network have DHCP?)"
                 kill -TERM "$pid" 2>/dev/null
             fi
@@ -82,9 +84,7 @@ link_hook() {
                     warn "the DHCP server on ${interface:-?} gave no DNS server – names will not resolve in the tunnel"
             fi
             : >"$tmp_dir/$name.lease"
-            if [[ -n ${NSLANES_NOTIFY_SOCKET:-} ]]; then
-                NOTIFY_SOCKET=$NSLANES_NOTIFY_SOCKET systemd-notify --ready --status=works || true
-            fi
+            ready
             health_write "$name" ok "lease ${new_ip_address:-} on ${interface:-}"
             ;;
         EXPIRE|NAK|NOCARRIER|RELEASE|STOP|DEPARTED)

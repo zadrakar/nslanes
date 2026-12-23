@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 #
-#   make check                      shellcheck, syntax checks, the manual page, systemd-analyze verify
+#   make check                      all checks that need no root and no VM, several at once: shellcheck, syntax, the
+#                                   options in all their lists, the manual page, the units, the tests in tests/unit,
+#                                   tests/menu, tests/watch and tests/ovpn; one alone: make check-lint … (see CHECKS)
 #   sudo make install               install to /usr/local, create the group nslanes, reload systemd
 #   sudo make uninstall             remove the installed files (keeps /etc/nslanes, proxy ports, enablement)
 #   make check-installed            exit 1 when an installed file differs from this tree
@@ -49,11 +51,15 @@ FILES = $(BINDIR)/nslanes $(HELPER) \
 CLIENT_SRC = $(sort $(wildcard src/client/*.sh))
 HELPER_SRC = $(sort $(wildcard src/helper/*.sh))
 SCRIPTS = completions/nslanes.bash $(wildcard tools/*)
-TESTS = $(wildcard tests/vm/*.sh tests/menu/*.sh tests/watch/*.sh tests/ovpn/*.sh)
+TESTS = $(wildcard tests/vm/*.sh tests/unit/*.sh tests/menu/*.sh tests/watch/*.sh tests/ovpn/*.sh)
 
 lint_parts = { echo '\#!/bin/bash'; for f in $(1); do echo ". $$f"; done; } | $(SHELLCHECK) -x -a -
 
-.PHONY: all version install-files install uninstall check-installed check check-man release-check
+# The parts of make check; the longest first, so that it does not run alone at the end
+CHECKS = check-watch check-menu check-ovpn check-helper check-client check-units check-lint check-lint-client \
+	check-lint-helper check-syntax check-options check-man
+
+.PHONY: all version install-files install uninstall check-installed check $(CHECKS) release-check
 
 all:
 	@echo "nothing to build: make check, sudo make install, sudo make uninstall, make check-installed"
@@ -108,6 +114,10 @@ install:
 
 uninstall:
 	@[ "$$(id -u)" = 0 ] || { echo "run it as root: sudo make uninstall" >&2; exit 1; }
+	@# without the unit files and the helper nobody could take them down properly
+	@up=$$(systemctl list-units --plain --no-legend --state=active,activating 'nslanes@*.service' 'nslanes-proxy@*' | cut -d' ' -f1 | xargs); \
+		[ -z "$$up" ] || { echo "still running: $$up" >&2; \
+		echo "first nslanes --proxy TUNNEL off, nslanes --permanent TUNNEL off and nslanes --stop TUNNEL" >&2; exit 1; }
 	rm -f $(FILES)
 	systemctl daemon-reload
 	@echo "kept: /etc/nslanes (tunnels, settings), proxy ports in /etc/systemd/system/nslanes-proxy@*.socket.d, the group nslanes"
@@ -136,19 +146,44 @@ release-check: version
 	$(MAKE) --no-print-directory check
 	@echo "ready: push this commit, run the VM tests and the hardware on it, then tag it v$(VERSION)"
 
-check: check-man
-	tools/check-options
-	$(SHELLCHECK) -x $(SCRIPTS) $(TESTS)
-	@# the parts share variables: checked together, reported with their own names and lines
-	$(call lint_parts,$(CLIENT_SRC))
-	$(call lint_parts,$(HELPER_SRC))
-	for f in $(SCRIPTS) $(TESTS) $(CLIENT_SRC) $(HELPER_SRC); do bash -n $$f || exit 1; done
-	zsh -n completions/_nslanes
-	tests/menu/render.sh
-	tests/watch/sim.sh
-	tests/ovpn/sanitise.sh
+# All of them at once, each one's output in one piece, and the others go on after a failure. With a -j of your own
+# (make -j2 check) that one counts.
+check:
+	@$(MAKE) --no-print-directory -k $(if $(filter -j%,$(MAKEFLAGS)),,-j$(shell nproc)) --output-sync=target $(CHECKS)
+	@echo "all checks passed"
+
+check-options:
+	@tools/check-options && echo "options ok"
+
+check-lint:
+	@$(SHELLCHECK) -x $(SCRIPTS) $(TESTS) && echo "shellcheck ok: scripts and tests"
+# the parts share variables: checked together, reported with their own names and lines
+check-lint-client:
+	@$(call lint_parts,$(CLIENT_SRC)) && echo "shellcheck ok: nslanes"
+check-lint-helper:
+	@$(call lint_parts,$(HELPER_SRC)) && echo "shellcheck ok: nslanes-helper"
+
+check-syntax:
+	@for f in $(SCRIPTS) $(TESTS) $(CLIENT_SRC) $(HELPER_SRC); do bash -n $$f || exit 1; done
+	@zsh -n completions/_nslanes
+	@echo "syntax ok"
+
+check-client:
+	@tests/unit/client.sh
+check-helper:
+	@tests/unit/helper.sh
+check-menu:
+	@tests/menu/render.sh
+check-watch:
+	@tests/watch/sim.sh
+check-ovpn:
+	@tests/ovpn/sanitise.sh
+
+# the units as they are installed, with the helper where they expect it; and the two programs put together
+check-units:
 	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
 	$(MAKE) --no-print-directory -s DESTDIR=$$tmp PREFIX=/usr LIBEXECDIR=/usr/lib/nslanes install-files >/dev/null && \
+	bash -n $$tmp/usr/bin/nslanes && bash -n $$tmp/usr/lib/nslanes/nslanes-helper && \
 	mkdir $$tmp/units && cd $$tmp/units && \
 	for u in nslanes@ nslanes-proxy@; do \
 		sed "s|/usr/lib/nslanes/|$$tmp/usr/lib/nslanes/|" $$tmp/usr/lib/systemd/system/$$u.service >$$u.service; done && \

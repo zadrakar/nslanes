@@ -24,6 +24,7 @@ case $cmd in
         ;;
     list)
         tunnels
+        unused_files
         ;;
     selftest)
         echo "-4: $(family_status 4)"
@@ -34,17 +35,23 @@ case $cmd in
         ;;
     start|stop|enable|disable|proxy-on|proxy-off)
         (( $# == 1 )) || die "usage: nslanes-helper $cmd TUNNEL"
-        check_name "$1"
         unit=nslanes@$1.service
         socket=nslanes-proxy@$1.socket
-        lock "$1"
-        check_name "$1"    # again: it may have been removed while this waited
+        # what runs can be stopped, and switched off, also when its configuration has been removed
+        known() {
+            [[ $1 =~ $name_re && $cmd == @(stop|disable|proxy-off) ]] &&
+                { systemctl -q is-active "$unit" || is_permanent "$1" || proxy_enabled "$1"; } || check_name "$1"
+        }
+        known "$1"
+        if [[ $cmd == stop ]]; then lock_stopping "$1"; else lock "$1"; fi
+        known "$1"    # again: it may have been removed while this waited
         case $cmd in
             start)
                 bring_up "$1" || die "$err"
-                # whatever happens from here on: an on-demand tunnel is watched
-                tunnel=$1
-                trap 'start_reaper "$tunnel"' EXIT
+                watch_at_exit "$1"
+                : >"$held_dir/$1"    # started by hand: up until it is stopped by hand
+                # a watcher from before an upgrade does not know the mark
+                systemctl stop "nslanes-reap-$1.service" 2>/dev/null || true
                 proxy_resume "$1"
                 ! proxy_enabled "$1" || systemctl start "$socket" || warn "$1 is up, but its proxy did not start"
                 unlock
@@ -52,18 +59,23 @@ case $cmd in
             # the proxy pauses too, otherwise its next connection would bring the tunnel straight back up
             stop)
                 ! proxy_enabled "$1" || proxy_pause "$1"
+                # the client has ended its user's programs, others' (or root's) may still be there
+                ! has_pids "$1" || warn "programs that still run in $1 (of another user?) have no network now"
                 systemctl stop "$unit"
+                # stopped by hand: a failure before that is no news any more
+                systemctl reset-failed "$unit" 2>/dev/null || true
+                rm -f "$health_dir/$1.failed"
                 ;;
             enable)
                 bring_up "$1" permanent || die "$err"
+                watch_at_exit "$1"
                 proxy_resume "$1"
                 systemctl enable -q "$unit"
                 ! proxy_enabled "$1" || systemctl start "$socket" || warn "$1 is up, but its proxy did not start"
                 ;;
-            disable)
+            disable)    # only the next boot changes: what is up stays up until it is stopped
+                ! systemctl -q is-active "$unit" || : >"$held_dir/$1"
                 systemctl disable -q "$unit"
-                unlock
-                start_reaper "$1"
                 ;;
             proxy-on)  proxy_on "$1" ;;
             proxy-off) unlock; proxy_off "$1" ;;
@@ -76,8 +88,9 @@ case $cmd in
         require_unit "$(tunnel_cgroup "$1")"
         if [[ $cmd == up ]]; then
             # a failed start leaves nothing behind (the trap runs where exit was called: not "$1" there)
-            tunnel=$1
-            trap 'tunnel_down "$tunnel"' EXIT
+            unit_tunnel=$1
+            trap 'tunnel_down "$unit_tunnel"' EXIT
+            rm -f "$health_dir/$1.failed"
             case $(tunnel_type "$1") in
                 ovpn) ovpn_run "$1" ;;      # for the life of the tunnel; never returns
                 link) link_up "$1" ;;       # with DHCP the same
@@ -89,6 +102,8 @@ case $cmd in
             tunnel_watch "$1" "$(tunnel_type "$1")"
         fi
         tunnel_down "$1"
+        rm -f "$held_dir/$1"
+        reason_by_result "$1" "${SERVICE_RESULT:-success}"
         ;;
     ovpn-up)
         # OpenVPN adds its own arguments (device, MTU, addresses, init|restart): the values come from its
@@ -111,27 +126,25 @@ case $cmd in
         link_hook "$1"
         ;;
     proxy)
-        (( $# == 1 )) || die "usage: nslanes-helper proxy TUNNEL"
-        check_name "$1"
+        (( $# == 1 )) && [[ $1 =~ $name_re ]] || die "usage: nslanes-helper proxy TUNNEL"
         require_unit "$(proxy_cgroup "$1")"
         proxy_serve "$1"
         ;;
     reap-start)
-        (( $# == 1 )) || die "usage: nslanes-helper reap-start TUNNEL"
-        check_name "$1"
+        (( $# == 1 )) && [[ $1 =~ $name_re ]] || die "usage: nslanes-helper reap-start TUNNEL"
         require_unit "$(proxy_cgroup "$1")"
         prepare_run_dir
         has_runs "$1" || true    # removes the marker of the ended proxy
         start_reaper "$1"
         ;;
     reap)
-        (( $# == 1 )) || die "usage: nslanes-helper reap TUNNEL"
-        check_name "$1"
+        # not check_name: a tunnel whose configuration has been removed is taken down all the same
+        (( $# == 1 )) && [[ $1 =~ $name_re ]] || die "usage: nslanes-helper reap TUNNEL"
         require_unit "$(reap_cgroup "$1")"
         reap "$1"
         ;;
     *)
-        die "usage: nslanes-helper run|start|stop|enable|disable|proxy-on|proxy-off|list|selftest|--version …"
+        die "usage: nslanes-helper run|start|stop|enable|disable|proxy-on|proxy-off|port|list|selftest|--version …"
         ;;
 esac
 exit

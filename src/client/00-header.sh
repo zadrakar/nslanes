@@ -4,14 +4,10 @@
 # nslanes – run programs through VPN tunnels, each tunnel in its own network namespace, and manage the tunnels
 #
 # Usage:
-#   nslanes                     in a terminal: the tunnels with their state, refreshed every 2 s; ↑↓ select a
-#                               tunnel, Enter or → offers what can be done with it: start or stop it, end the
-#                               programs in it, make it permanent or on demand, switch its proxy on or off, open
-#                               a shell or Firefox in it, share its network port or keep it (--port); ← or Esc
-#                               goes back. VPN tunnels first, then network ports, each in its own colour. STATE
-#                               tells when a running tunnel has a problem: no reply (the server does not answer),
-#                               offline (this machine has no network), reconnect, no lease, no cable.
-#                               Without a terminal: the overview only.
+#   nslanes                     in a terminal: a menu of the tunnels with their state, refreshed every 2 s; ↑↓ or a
+#                               number select a tunnel, Enter opens it: a shell or Firefox in it, start or stop it,
+#                               permanent, its proxy, sharing its network port. Without a terminal: the overview,
+#                               as --status.
 #   nslanes TUNNEL              a shell in the tunnel (whatever you start from it goes through the tunnel)
 #   nslanes TUNNEL COMMAND...   a command in the tunnel, arguments passed unchanged
 #   nslanes TUNNEL firefox ...  Firefox with its own profile "nslanes" (-P nslanes is added; another profile:
@@ -19,7 +15,17 @@
 #   nslanes -4|-6 TUNNEL ...    the same, but the program uses only IPv4 / only IPv6 (also --ipv4, --ipv6);
 #                               other programs in the tunnel are not affected. Optional: not every system can
 #                               do it (nslanes --version tells). sudo and setuid programs do not work in it.
-#   nslanes --proxy             the proxies: socks5://127.0.0.1:PORT of every tunnel that has one on
+#   nslanes --status            the tunnels with their state, mode, proxy and your programs. STATE tells when a
+#                               running tunnel has a problem: no reply (the server does not answer), offline (this
+#                               machine has no network), connecting, no lease, no cable. MODE: on demand, by hand
+#                               (started with --start or in the menu), permanent.
+#   nslanes --start TUNNEL      bring the tunnel up until you stop it, also with nothing running in it
+#   nslanes --stop [-y] TUNNEL  end your programs in it, asking first (-y: without asking), and take it down. Its
+#                               proxy pauses until the next --start.
+#   nslanes --permanent TUNNEL on|off
+#                               on: up now and after every boot. off: only the next boot changes, a running tunnel
+#                               stays up until you stop it.
+#   nslanes --proxy [TUNNEL]    the proxies that are on: socks5h://127.0.0.1:PORT and what they do
 #   nslanes --proxy TUNNEL on|off
 #                               a SOCKS5 proxy into the tunnel on 127.0.0.1 in the main network, for programs
 #                               that must stay outside or use several tunnels at once. The port is chosen at the
@@ -30,7 +36,7 @@
 #                               keep: the port is only for nslanes, NetworkManager leaves it alone; share: the
 #                               main network (NetworkManager) uses it while no tunnel has it, the tunnel takes
 #                               it when it starts. Asks for your sudo password: an administrator decides.
-#   nslanes --list              the names of the configured tunnels
+#   nslanes --list              only the names of the tunnels, for scripts
 #   nslanes --version           versions and whether -4/-6 are available
 #
 # Examples:
@@ -40,10 +46,10 @@
 #   nslanes --proxy warp on && curl -x socks5h://127.0.0.1:1081 https://www.cloudflare.com/cdn-cgi/trace
 #
 # Tunnels:
-#   An on-demand tunnel comes up with the first program (or proxy connection) and goes down after the last one
-#   ends; a permanent one runs all the time. Programs in a tunnel have no other network: when it goes down, they
-#   have none. The root work is done by nslanes-helper through sudo (members of the group nslanes); it switches
-#   back to you before running the program.
+#   An on-demand tunnel comes up with the first program (or proxy connection) and goes down about 10 seconds after
+#   the last one ends. One started by hand stays up until you stop it, a permanent one runs all the time. Programs
+#   in a tunnel have no other network: when it goes down, they have none. The root work is done by nslanes-helper
+#   through sudo (members of the group nslanes); it switches back to you before running the program.
 #
 # Files:
 #   /etc/nslanes/tunnels/TUNNEL.conf
@@ -67,37 +73,90 @@
 #   1                           an error of nslanes
 #   125                         an error of the helper (it did not run the program); 1 when standard error is not
 #                               a terminal
+#   127                         the command was not found
 set -euo pipefail
+# The source is in parts, src/client/*.sh, which make install puts together in the order of their names.
 
 VERSION='@VERSION@'
 helper='@LIBEXECDIR@/nslanes-helper'
-api_min=1
+api_min=4
 ff_profile=${NSLANES_FIREFOX_PROFILE:-nslanes}
 
-# Inner step: already runs in the tunnel as you, but with the clean environment from the helper.
-# Restores the original environment variables and umask (the first entry) and runs the command.
-if [[ ${1:-} == --inside ]]; then
-    mapfile -d '' -t vars <"$2"
-    rm -f -- "$2"
-    shift 2
-    if [[ ${vars[0]:-} =~ ^NSLANES_UMASK=([0-7]{3,4})$ ]]; then
+# Inner step: already runs in the tunnel as you, but with the clean environment from the helper. Restores the original
+# environment and umask (the first entry of the file) and becomes the command. The variables are exported here: as
+# arguments of env everybody would see them in ps for a moment. Only names that bash cannot hold, or that mean something
+# to it, go through env (they are no secrets).
+# (--inside-shell: says where the shell is, which looks like any other one)
+if [[ ${1:-} == @(--inside|--inside-shell) ]]; then
+    nsl_step=$1
+    shift
+    mapfile -d '' -t nsl_vars <"$1"
+    rm -f -- "$1"
+    shift
+    if [[ ${nsl_vars[0]:-} =~ ^NSLANES_UMASK=([0-7]{3,4})$ ]]; then
         umask "${BASH_REMATCH[1]}"
-        vars=("${vars[@]:1}")
+        nsl_vars=("${nsl_vars[@]:1}")
     fi
-    # env would take a command with = in its path for one more variable
-    # shellcheck disable=SC2016    # expanded by the inner bash
-    [[ $1 != *=* || ! -f $1 ]] || set -- /bin/bash -c 'exec "$@"' bash "$@"
-    exec env -i "${vars[@]}" "$@"
+    for nsl_n in $(compgen -e); do export -n "${nsl_n?}"; done
+    nsl_rest=()
+    nsl_own='^(_|nsl_.*|BASH.*|COMP_.*|DIRSTACK|EPOCH.*|E?UID|EXECIGNORE|FUNC.*|GROUPS|HISTCMD|IFS|LANG|LC_.*|LINENO'
+    nsl_own+='|OPT.*|PIPESTATUS|POSIXLY_CORRECT|PPID|S?RANDOM|SECONDS|SHELLOPTS|SHLVL)$'
+    for nsl_v in "${nsl_vars[@]}"; do
+        nsl_n=${nsl_v%%=*}
+        if [[ $nsl_n =~ ^[A-Za-z_][A-Za-z0-9_]*$ && ! $nsl_n =~ $nsl_own ]]; then export "${nsl_v?}"
+        else nsl_rest+=("$nsl_v"); fi
+    done
+    [[ $nsl_step == --inside || ! -t 2 ]] || echo "nslanes: a shell in $NSLANES_TUNNEL – exit leaves it" >&2
+    # env would take a command with = in its name for one more variable: something harmless in between
+    [[ $1 != *=* ]] || set -- /usr/bin/nice -n 0 "$@"
+    exec /usr/bin/env -u SHLVL "${nsl_rest[@]}" "$@"    # bash itself exports SHLVL
 fi
 
-die() {
-    echo "nslanes: ${*//[[:cntrl:]]/?}" >&2    # names of files and what is in them
-    # started without a terminal (a menu, a panel): show the error as a notification
-    [[ -t 2 ]] || notify-send -a nslanes -i dialog-error nslanes "$*" 2>/dev/null || true
-    exit 1
+# notify TEXT – an error of a program started without any terminal (a launcher, a panel) as a notification; when the menu
+# started it, into the menu's file
+notify() {
+    if [[ -n ${NSLANES_ERRFILE:-} ]]; then
+        [[ ! -w $NSLANES_ERRFILE ]] || printf '%s\n' "$1" >"$NSLANES_ERRFILE"
+    elif [[ ! -t 0 && ! -t 1 && ! -t 2 && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
+        notify-send -a nslanes -i dialog-error nslanes "$1" 2>/dev/null || true
+    fi
+}
+# die TEXT – with the exit status 1; die_with STATUS TEXT
+die() { die_with 1 "$@"; }
+die_with() {
+    local rc=$1
+    shift
+    [[ -z ${in_menu:-} ]] || menu_suspend    # the message must stay on the terminal
+    to_plain "$*"    # names of files and what is in them
+    printf 'nslanes: %s\n' "$plain" >&2
+    notify "$*"
+    exit "$rc"
 }
 
-usage() { sed -n '3,/^set -/{/^set -/d;s/^# \{0,1\}//p}' "$0"; }
+help() {
+    cat <<'EOF'
+nslanes – run programs through VPN tunnels, each in its own network namespace
+
+  nslanes                       the menu: all tunnels and what can be done with them
+  nslanes TUNNEL                a shell in the tunnel
+  nslanes TUNNEL COMMAND...     a command in it (firefox gets a profile of its own)
+  nslanes -4|-6 TUNNEL ...      this program uses only IPv4 / only IPv6
+
+  nslanes --status              the tunnels, their state, proxies and programs
+  nslanes --start TUNNEL        bring it up until you stop it
+  nslanes --stop [-y] TUNNEL    end its programs and take it down (-y: do not ask)
+  nslanes --permanent TUNNEL on|off     up now and after every boot
+  nslanes --proxy [TUNNEL [on|off]]     SOCKS5 proxy into it on 127.0.0.1
+  nslanes --port [TUNNEL keep|share]    network port: only for nslanes, or shared
+  nslanes --list                the names of the tunnels
+  nslanes --version             versions, and whether -4/-6 work here
+
+A tunnel comes up with its first program and goes down after the last one, unless
+it was started by hand or is permanent.
+Tunnels: /etc/nslanes/tunnels/NAME.conf (WireGuard), NAME.ovpn (OpenVPN),
+NAME.link (network port). More: man nslanes
+EOF
+}
 self=$(readlink -f -- "$0")
 
 # The helper must be reachable through sudo and new enough; otherwise say why.
@@ -110,11 +169,14 @@ check_helper() {
         die "this system does not run systemd as its init system – nslanes needs it (its tunnels are systemd units)"
     [[ -x $helper ]] || die "$helper is missing – nslanes is not installed completely"
     if ! out=$(sudo -n "$helper" --version 2>/dev/null); then
+        [[ $(</proc/self/status) != *$'\nNoNewPrivs:\t1'* ]] ||
+            die "sudo cannot work in this shell${NSLANES_IP:+ (it was started with -$NSLANES_IP)} – run nslanes outside it"
         if [[ " $(id -nG) " != *" nslanes "* ]]; then
             if [[ ",$(getent group nslanes | cut -d: -f4)," == *",$(id -un),"* ]]; then
-                die "you were added to the group nslanes, but this session started before – log in again"
+                die "you were added to the group nslanes, but this session started before – log in again" \
+                    "(log out completely, tmux too), or for this shell alone: newgrp nslanes"
             fi
-            die "you are not in the group nslanes (sudo usermod -aG nslanes $(id -un), then log in again)"
+            die "you are not in the group nslanes: sudo usermod -aG nslanes $(id -un), then log in again"
         fi
         die "cannot run $helper through sudo (is /etc/sudoers.d/50-nslanes missing?)"
     fi
@@ -122,9 +184,4 @@ check_helper() {
     [[ $helper_api =~ ^[0-9]+$ ]] && (( helper_api >= api_min )) ||
         die "the installed helper is older than nslanes – reinstall nslanes"
 }
-h() { check_helper; sudo -n "$helper" "$@"; }
-
-# printable TEXT – text nslanes did not write itself (names of programs, what a server or a web page said) without
-# control characters: they could move the cursor or worse
-printable() { printf '%s' "${1//[![:print:]]/?}"; }
-
+h() { sudo -n "$helper" "$@"; }    # after check_helper

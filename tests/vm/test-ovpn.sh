@@ -1,7 +1,8 @@
 #!/bin/bash
-# nslanes VM test of OpenVPN tunnels (Debian, Ubuntu, Arch): a local OpenVPN server (user name + password) in the
+# nslanes VM test of OpenVPN tunnels: a local OpenVPN server (user name + password) in the
 # VM's main network, tunnels "ov" (right password) and "ovbad" (wrong one) through it. The client configuration
-# carries lines that must be left out (up, setenv, management); the server pushes routes and DNS in both forms.
+# carries lines that must be left out (up, setenv, management); the server pushes routes, DNS in both forms and a log
+# level that would log keys.
 # A second server (TCP, client certificate only, tls-auth) for tunnel "ovcert" with two remotes, the second one
 # by name.
 # shellcheck disable=SC1091    # /etc/os-release of the VM
@@ -48,6 +49,11 @@ push "dhcp-option DOMAIN bad;name"
 push "dns server 1 address 10.0.2.3"
 push "dns server 1 address fd98::53"
 push "dns search-domains example.test"
+push "verb 9"
+push "\"verb\" 9"
+push "'verb' 9"
+push "\\ verb 9"
+push " verb 9"
 keepalive 10 60
 script-security 2
 auth-user-pass-verify /root/ovauth.sh via-file
@@ -84,14 +90,16 @@ set +x
 
 echo '##### connect, addresses, routes, DNS'
 T 'nslanes --version'
-expect_T 'overview' 'both +conflict +down.*ov +ovpn +down' 'nslanes'
+expect_T 'overview' 'both +[?] +2 files.*ov +ovpn +down' 'nslanes'
 expect_T 'pushed addresses, routes and DNS' 'ov-ov .*10\.98\.0\.[0-9]+/24 fd98::[0-9a-f]+/64.*default dev ov-ov.*default dev ov-ov.*nameserver 10\.0\.2\.3.*rc=0' 'nslanes ov sh -c "ip -br addr; ip route; ip -6 route; cat /etc/resolv.conf"'
 expect_T 'through the tunnel' '200.*rc=0' 'nslanes ov curl -s -m 5 -o /dev/null -w "%{http_code}\n" http://10.98.0.1:8000/'
 soft_expect_T 'internet through the tunnel' '200.*rc=0' 'nslanes ov curl -s -m 10 -o /dev/null -w "%{http_code}\n" https://deb.debian.org/'
 expect_family '-6 allows IPv6' '200.*rc=0' 'nslanes -6 ov curl -s -m 5 -o /dev/null -w "%{http_code}\n" "http://[fd98::1]:8000/"'
 expect_family '-4 blocks IPv6' '000.*rc=[1-9]' 'nslanes -4 ov curl -s -m 5 -o /dev/null -w "%{http_code}\n" "http://[fd98::1]:8000/"'
 expect 'what is left out is reported' 'left out .*: dev script-security up route-up setenv management' -- journalctl -b --no-pager -o cat -u nslanes@ov -g 'left out|nslanes:'
+expect 'the pushed verb is ignored' 'removed by filter: .verb 9' -- journalctl -b --no-pager -o cat -u nslanes@ov -g 'removed by filter: .verb'
 
+expect 'no level changed' 'rc=1' -- journalctl -b --no-pager -o cat -u nslanes@ov -g 'level changed'
 echo '##### the main network is untouched, the dropped lines did nothing'
 expect 'the lines left out did nothing' '!(^|[[:space:]])/tmp/pwned' -- ls /tmp/pwned-up /tmp/pwned-long
 expect 'no management port' '!LISTEN' -- ss -Hltn 'sport = :7505'
@@ -103,7 +111,7 @@ untouched
 r ip -br link
 
 echo '##### proxy'
-expect_T 'proxy on' 'socks5://127\.0\.0\.1:1081.*rc=0' 'nslanes --proxy ov on'
+expect_T 'proxy on' 'socks5h://127\.0\.0\.1:1081.*rc=0' 'nslanes --proxy ov on'
 expect 'through the proxy' '200.*rc=0' -- curl -s -m 10 -o /dev/null -w "%{http_code}\n" -x socks5h://127.0.0.1:1081 http://10.98.0.1:8000/
 
 echo '##### reconnect (SIGUSR1) while a program runs'
@@ -136,6 +144,7 @@ r kill -TERM "$ovpid"
 sleep 4
 expect 'openvpn killed: the unit fails' 'failed' -- systemctl is-active nslanes@ov
 expect 'openvpn killed: the reason' 'openvpn ended' -- journalctl -b --no-pager -o cat -u nslanes@ov -n 4
+expect 'openvpn killed: the reason is kept' 'openvpn ended' -- cat /run/nslanes/health/ov.failed
 expect 'openvpn killed: no namespace left' '!ov' -- ip netns list
 r ip -br link
 T 'nslanes'
@@ -149,6 +158,8 @@ pkill -x sleep || true
 
 echo '##### wrong password, both files, unit-only subcommands'
 expect_T 'a wrong password' 'refused the user name or password.*rc=1' 'nslanes ovbad true'
+expect_T 'failed in the overview' 'ovbad +ovpn +failed' 'nslanes --status'
+expect_T 'the reason is kept for the group' 'refused the user name or password.*rc=0' 'cat /run/nslanes/health/ovbad.failed'
 expect_T 'two configurations' 'has several configurations.*rc=1' 'nslanes both true'
 expect_T 'ovpn-up is not for the group' 'password is required.*rc=1' 'sudo -n /usr/local/libexec/nslanes-helper ovpn-up ov'
 T 'script_type=up dev=ov-ov /usr/local/libexec/nslanes-helper ovpn-up ov'
@@ -221,6 +232,14 @@ T 'setsid nslanes ovdead true >/dev/null 2>&1 </dev/null & sleep 2'
 expect 'it is still starting' '^activating' -- systemctl is-active nslanes@ovdead
 expect_T 'another tunnel starts meanwhile' 'in time' 'timeout 20 nslanes ovcert true && echo in time'
 r systemctl stop nslanes@ovdead
+
+echo '##### a permanent tunnel comes up without its server, as at boot'
+r systemctl enable -q nslanes@ovdead
+expect 'it is up at once' 'rc=0' -- timeout 15 systemctl start nslanes@ovdead
+expect_T 'and says that it is connecting' 'ovdead +ovpn +connecting +permanent' 'nslanes --status'
+T 'nslanes --permanent ovdead off'
+expect_T '--stop' 'ovdead is down.*rc=0' 'nslanes --stop ovdead'
+expect 'it is down' '^inactive' -- systemctl is-active nslanes@ovdead
 
 echo '##### a start interrupted with Ctrl+C: it is taken back, and another tunnel of the exclusive group is alone'
 for n in dead cert; do cp -p /etc/nslanes/tunnels/ov$n.ovpn /etc/nslanes/tunnels/ovx-$n.ovpn; done

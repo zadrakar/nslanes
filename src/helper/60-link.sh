@@ -15,6 +15,15 @@
 ip4_re='^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
 ip6_re='^[0-9A-Fa-f]*:[0-9A-Fa-f:]*$'
 link_dev='' link_mac='' link_dhcp='' link_share='' link_addrs=() link_gws=() link_dns=()
+# yes_no WORD – sets yes (1 or empty); status 1 when it is neither
+yes=''
+yes_no() {
+    case ${1,,} in
+        yes|true|on|1)  yes=1 ;;
+        no|false|off|0) yes='' ;;
+        *)              yes=''; return 1 ;;
+    esac
+}
 link_read() {
     local conf=$conf_dir/$1.link line key v vals n=0 gw4='' gw6=''
     link_dev='' link_mac='' link_dhcp='' link_share='' link_addrs=() link_gws=() link_dns=()
@@ -67,12 +76,8 @@ link_read() {
                 done
                 ;;
             DHCP|SHARE)
-                case ${vals[*],,} in
-                    yes|true|on|1)  v=1 ;;
-                    no|false|off|0) v='' ;;
-                    *)              die "$conf: $key is yes or no" ;;
-                esac
-                if [[ $key == DHCP ]]; then link_dhcp=$v; else link_share=$v; fi
+                yes_no "${vals[*]}" || die "$conf: $key is yes or no"
+                if [[ $key == DHCP ]]; then link_dhcp=$yes; else link_share=$yes; fi
                 ;;
             *)
                 die "$conf: unknown key $key (known: DEVICE MAC ADDRESS GATEWAY DNS DHCP SHARE)"
@@ -88,16 +93,8 @@ link_read() {
     fi
 }
 
-# link_shared TUNNEL – SHARE=yes in its configuration (for the list: a broken file is not an error here)
-link_shared() {
-    local f=$conf_dir/$1.link line v=''
-    [[ -r $f ]] || return 1
-    while IFS= read -r line || [[ -n $line ]]; do
-        line=${line%%#*}
-        [[ $line =~ ^[[:space:]]*SHARE[[:space:]]*=[[:space:]]*([^[:space:]]*) ]] && v=${BASH_REMATCH[1],,}
-    done <"$f"
-    [[ $v == @(yes|true|on|1) ]]
-}
+# link_shared TUNNEL – SHARE=yes in its configuration (for the list: a broken file is not shared)
+link_shared() { (link_read "$1" 2>/dev/null; [[ -n $link_share ]]); }
 
 # link_mac_of DEVICE – its permanent MAC address when the driver reports one, else the current one. From ip's own
 # part of the line: for a device with SR-IOV the line goes on with the MAC addresses of its virtual functions.
@@ -112,13 +109,17 @@ link_mac_of() {
 
 # link_find – the port in the main network, by DEVICE= or MAC= (sets link_dev). Only a physical port (also on
 # USB): a virtual device with the same MAC address – a VLAN, a macvlan on the main network – is never taken.
+ports_with_mac() {
+    local d
+    for d in /sys/class/net/*; do
+        [[ -e $d/device ]] || continue
+        [[ $(<"$d/address") != "$1" && $(link_mac_of "${d##*/}") != "$1" ]] || echo "${d##*/}"
+    done
+}
 link_find() {
-    local d found=()
+    local found=()
     if [[ -n $link_mac ]]; then
-        for d in /sys/class/net/*; do
-            [[ -e $d/device ]] || continue
-            [[ $(<"$d/address") == "$link_mac" || $(link_mac_of "${d##*/}") == "$link_mac" ]] && found+=("${d##*/}")
-        done
+        mapfile -t found < <(ports_with_mac "$link_mac")
         (( ${#found[@]} )) ||
             die "no network port with the MAC address $link_mac in the main network (not plugged in, or another tunnel has it)"
         (( ${#found[@]} == 1 )) || die "several network ports have the MAC address $link_mac (${found[*]}) – name one with DEVICE="
@@ -128,14 +129,18 @@ link_find() {
         die "network device $link_dev is not in the main network (not plugged in, or another tunnel has it)"
 }
 
-# link_check – refuse a port that must not move: lo, a virtual device, Wi-Fi, a port of a bridge or bond, one that
+nm_running() { command -v nmcli >/dev/null && [[ $(timeout 5 nmcli -t -g RUNNING general 2>/dev/null) == running ]]; }
+# nm_state DEVICE – NetworkManager's state of it: "10 (unmanaged)" …, or nothing
+nm_state() { timeout 5 nmcli -t -g GENERAL.STATE device show "$1" 2>/dev/null || true; }
+
+# link_check TUNNEL – refuse a port that must not move: lo, a virtual device, Wi-Fi, a port of a bridge or bond, one that
 # carries VLANs or other devices, one the main network uses (a wrong DEVICE, or the network manager configured
 # it: moving it could cut the machine off) and one a network manager manages: whenever the tunnel is down, it
 # would configure the port – with the device on the desk's DHCP server even the main network's routes and DNS.
 # SHARE=yes says the main network may use the port: then only the first checks apply.
-nm_running() { command -v nmcli >/dev/null && [[ $(timeout 5 nmcli -t -g RUNNING general 2>/dev/null) == running ]]; }
-link_check() {    # link_check TUNNEL
+link_check() {
     local name=$1 dev=$link_dev s=/sys/class/net/$link_dev a state idx
+    local fix="nslanes --port $name keep, or SHARE=yes (README)"
     [[ $dev != lo ]] || die "lo cannot be a tunnel's port"
     [[ -e $s/device ]] || die "$dev is not a network port of this machine but a virtual device – not supported"
     [[ ! -e $s/wireless && ! -e $s/phy80211 ]] || die "$dev is a Wi-Fi device – Wi-Fi ports are not supported yet"
@@ -144,13 +149,13 @@ link_check() {    # link_check TUNNEL
     [[ -z $a ]] || die "$dev carries other network devices ($a) – they would lose it"
     [[ -z $link_share ]] || return 0
     a=$(ip -o address show dev "$dev" scope global | awk '{ print $4 }' | xargs)
-    [[ -z $a ]] || die "$dev is in use by the main network (address $a) – the network manager must leave the port to nslanes: nslanes --port $name keep, or SHARE=yes (README)"
+    [[ -z $a ]] || die "$dev is in use by the main network (address $a) – the network manager must leave the port to nslanes: $fix"
     [[ -z $(ip route show default dev "$dev" 2>/dev/null; ip -6 route show default dev "$dev" 2>/dev/null) ]] ||
-        die "$dev carries a default route of the main network – the network manager must leave the port to nslanes: nslanes --port $name keep, or SHARE=yes (README)"
+        die "$dev carries a default route of the main network – the network manager must leave the port to nslanes: $fix"
     if nm_running; then
-        state=$(timeout 5 nmcli -t -g GENERAL.STATE device show "$dev" 2>/dev/null) || state=
+        state=$(nm_state "$dev")
         [[ -z $state || $state == 10* ]] ||
-            die "NetworkManager manages $dev – it would configure the port whenever the tunnel is down: nslanes --port $name keep, or SHARE=yes (README)"
+            die "NetworkManager manages $dev – it would configure the port whenever the tunnel is down: $fix"
     fi
     idx=$(<"$s/ifindex")
     if [[ -r /run/systemd/netif/links/$idx ]] && systemctl -q is-active systemd-networkd 2>/dev/null &&

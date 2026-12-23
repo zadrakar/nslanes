@@ -2,6 +2,7 @@
 marker='' files=()
 # shellcheck disable=SC2317,SC2329    # called by the trap in run_cmd
 run_cleanup() {
+    trap '' INT TERM HUP    # also for the commands below: Ctrl+C held down would end them, and nothing would watch the tunnel
     [[ -z $marker ]] || rm -f "$marker"
     (( ${#files[@]} == 0 )) || rm -f "${files[@]}"
     [[ -z ${run_name:-} ]] || start_reaper "$run_name"
@@ -32,6 +33,7 @@ run_cmd() {
     run_name=$name
     trap run_cleanup EXIT
     unlock
+    start_reaper "$name"    # already now: this process may be killed
 
     if [[ -n $family ]]; then
         [[ -n $(ip -n "$name" -"$family" address show scope global) ]] || die "tunnel $name has no IPv$family address"
@@ -58,8 +60,11 @@ run_cmd() {
     trap ':' INT TERM HUP
     nscd_prepare
     [[ -z $resolv ]] || files=("${files[0]}")    # the keeper removes the other one, when nobody needs it any more
-    ip netns exec "$name" sh -c "$hide_sh" "$name" "$resolv" "$keep_sh" \
-        setpriv --reuid="$uid" --regid="$gid" --init-groups --reset-env "${limit[@]}" -- "$@" || rc=$?
+    # without bash's own message when a signal ends the program ("Terminated  ip netns exec …")
+    {
+        ip netns exec "$name" sh -c "$hide_sh" "$name" "$resolv" "$keep_sh" \
+            setpriv --reuid="$uid" --regid="$gid" --init-groups --reset-env "${limit[@]}" -- "$@" 2>&3 3>&- || rc=$?
+    } 3>&2 2>/dev/null
     exit "$rc"
 }
 

@@ -1,38 +1,53 @@
 #compdef nslanes
 # SPDX-License-Identifier: MIT
-# zsh completion for nslanes: the options, the tunnel name (with its state), then the command and its own
-# arguments, as if written without "nslanes [-4|-6] TUNNEL" (like sudo); nslanes --proxy TUNNEL on|off,
-# nslanes --port TUNNEL keep|share.
+# zsh completion for nslanes: the options and what follows them, the tunnel name (with its state), then the command and
+# its own arguments, as if written without "nslanes [-4|-6] TUNNEL" (like sudo).
 
 local -a tunnels opts
-local i=2
+local i=2 option=${words[2]}
 
+# the names with state, mode and proxy, from one call; the columns of --status are at least two spaces apart
 _nslanes_tunnels() {
-    local t state
-    for t in ${(f)"$(nslanes --list 2>/dev/null)"}; do
-        if systemctl -q is-active "nslanes@$t"; then state=up; else state=down; fi
-        if systemctl -q is-enabled "nslanes-proxy@$t.socket" 2>/dev/null; then state+=", proxy on"; fi
-        tunnels+=("$t:$state")
-    done
+    tunnels=(${(f)"$(nslanes --status 2>/dev/null |
+        awk -F '  +' 'NR > 1 { print $1 ":" $3 ", " $4 ($5 ~ /^:/ ? ", proxy " $5 : "") }')"})
     _describe -t tunnels tunnel tunnels
 }
 
-if [[ ${words[2]} == --proxy ]]; then
-    case $CURRENT in
-        3) _nslanes_tunnels ;;
-        4) opts=('on:SOCKS5 proxy on 127.0.0.1, also after reboot' 'off:switch the proxy off'); _describe -t actions action opts ;;
-    esac
-    return
-fi
-if [[ ${words[2]} == --port ]]; then
-    case $CURRENT in
-        3) tunnels=(${(f)"$(nslanes --port 2>/dev/null | sed -E 's/^([^ ]+) +/\1:/')"})
-           _describe -t tunnels 'network port tunnel' tunnels ;;
-        4) opts=('keep:the port only for nslanes, NetworkManager leaves it alone'
-                 'share:the main network uses the port while no tunnel has it'); _describe -t actions action opts ;;
-    esac
-    return
-fi
+case $option in
+    --start)
+        (( CURRENT != 3 )) || _nslanes_tunnels
+        return ;;
+    --stop)
+        if (( CURRENT == 3 )) && [[ $PREFIX == -* ]]; then
+            opts=('-y:end the programs in it without asking')
+            _describe -t options option opts
+        elif (( CURRENT == 3 )) || [[ $CURRENT == 4 && ${words[3]} == -y ]]; then
+            _nslanes_tunnels
+        fi
+        return ;;
+    --permanent|--proxy)
+        case $CURRENT in
+            3) _nslanes_tunnels ;;
+            4) if [[ $option == --proxy ]]; then
+                   opts=('on:SOCKS5 proxy on 127.0.0.1, also after a reboot' 'off:switch the proxy off')
+               else
+                   opts=('on:up now and after every boot' 'off:not at the next boot; what is up stays up')
+               fi
+               _describe -t actions action opts ;;
+        esac
+        return ;;
+    --port)
+        case $CURRENT in
+            3) tunnels=(${(f)"$(nslanes --port 2>/dev/null | sed -E 's/^([^ ]+) +/\1:/')"})
+               _describe -t tunnels 'network port' tunnels ;;
+            4) opts=('keep:the port is only for nslanes, NetworkManager leaves it alone'
+                     'share:the main network uses the port while no tunnel has it')
+               _describe -t actions action opts ;;
+        esac
+        return ;;
+    --status|--list|--version)
+        (( CURRENT == 2 )) || return ;;
+esac
 
 # the options before the tunnel
 while (( i < CURRENT )) && [[ ${words[i]} == -* ]]; do
@@ -42,7 +57,11 @@ done
 if (( CURRENT == i )); then
     if [[ $PREFIX == -* ]]; then
         opts=('-4:only IPv4' '-6:only IPv6' '--ipv4:only IPv4' '--ipv6:only IPv6' '--help:usage')
-        (( CURRENT == 2 )) && opts+=('--proxy:SOCKS5 proxy into a tunnel (list, or TUNNEL on|off)'
+        (( CURRENT == 2 )) && opts+=('--status:the tunnels, their state, proxies and programs'
+                                    '--start:bring a tunnel up until you stop it'
+                                    '--stop:end the programs in a tunnel and take it down'
+                                    '--permanent:a tunnel up now and after every boot (TUNNEL on|off)'
+                                    '--proxy:SOCKS5 proxy into a tunnel (list, or TUNNEL on|off)'
                                     '--port:network ports, only for nslanes or shared (list, or TUNNEL keep|share)'
                                     '--list:names of the tunnels' '--version:versions, whether -4/-6 work')
         _describe -t options option opts

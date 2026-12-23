@@ -1,16 +1,25 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# check-options – every --option of the usage in the header of nslanes must be in the completions and in the README's
-# usage block: four lists of the same thing would drift apart otherwise.
+# check-options – every --option of the usage in the header of nslanes must be in the completions, in the README's usage
+# block and in what --help prints, and --help must not know others: lists of the same thing would drift apart otherwise.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-usage=$(sed -n '/^# Usage:$/,/^# Examples:$/p' src/client/00-header.sh)
+header=src/client/00-header.sh
+usage=$(sed -n '/^# Usage:$/,/^# Examples:$/p' "$header")
+short=$(sed -n '/^help() {$/,/^EOF$/p' "$header")
 readme=$(sed -n '/^## Usage$/,/^- \*\*The menu/p' README.md)
 rc=0
+options() { grep -oE -- '--[a-z0-9]+' | sort -u; }
+has() { grep -qE -- "$1([^a-z0-9-]|\$)"; }    # has OPTION <TEXT
 while read -r o; do
     for f in completions/_nslanes completions/nslanes.bash; do
-        grep -qE -- "$o([^a-z0-9-]|\$)" "$f" || { echo "$f: $o is missing"; rc=1; }
+        has "$o" <"$f" || { echo "$f: $o is missing"; rc=1; }
     done
-    grep -qE -- "$o([^a-z0-9-]|\$)" <<<"$readme" || { echo "README.md (Usage): $o is missing"; rc=1; }
-done < <(grep -oE -- '--[a-z0-9]+' <<<"$usage" | sort -u)
+    has "$o" <<<"$readme" || { echo "README.md (Usage): $o is missing"; rc=1; }
+    # --help has only the short names of these two
+    [[ $o == --ipv[46] ]] || has "$o" <<<"$short" || { echo "$header, help(): $o is missing"; rc=1; }
+done < <(options <<<"$usage")
+while read -r o; do
+    has "$o" <<<"$usage" || { echo "$header: help() has $o, the usage above does not"; rc=1; }
+done < <(options <<<"$short")
 exit "$rc"

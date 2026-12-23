@@ -8,65 +8,102 @@ something from you or behaves differently.
 
 ### Upgrade notes
 
-- Tunnels that run during the upgrade show *up* without health data until they are restarted.
+- The user command and the helper must be of the same version (helper API 4): `make install` and packages install both.
+- Tunnels that run during the upgrade work on, but show no health until they are stopped and started.
+- For scripts:
+  - `nslanes --status` prints the overview (as `nslanes` without a terminal does). STATE has new words: *starting*,
+    *stopping*, *no reply*, *offline*, *connecting*, *no lease*, *no cable*, *2 files*. TYPE of a network port is `port`
+    (was `link`), and `?` when several files have one name (was `conflict`). MODE can be *by hand*. PROXY says *in use*
+    (was *active*) and *no tunnel* (was *closing*);
+  - `nslanes --proxy` prints `socks5h://` instead of `socks5://`, and the same words;
+  - `nslanes-helper list` also prints `! FILE` for a configuration whose name cannot be a tunnel's;
+  - a command that does not exist ends with 127, and the tunnel is not started.
+- An on-demand tunnel goes down about 10 seconds after its last program, not at once.
+- A tunnel started in the menu or with `nslanes-helper start` stays up until you stop it, and switching *permanent* off
+  leaves a running tunnel up.
 - The main process of `nslanes@TUNNEL.service` now stays for the life of the tunnel, for WireGuard too. Stop a tunnel,
-  do not kill that process: the unit would fail and the tunnel go down.
-- Column STATE of the overview has new words (*no reply*, *offline*, *starting*, *reconnect*, *no lease*, *no cable*)
-  for scripts that read it.
+  do not kill that process.
 - `EXCLUSIVE` with a prefix that contains another one (`proton proton-nl`) is refused: a tunnel belongs to one group.
 
 ### Added
 
-- Tunnel health: the menu and the overview (and, in one word, `systemctl status`) tell when a running tunnel has a
-  problem – the server does not answer, no network, no lease, no cable.
+- Tunnel health: the menu, the overview and `systemctl status` tell when a running tunnel has a problem – the server does
+  not answer, no network, no lease, no cable. For a failed tunnel the menu says why.
 - WireGuard: when the server does not answer, a name in `Endpoint` is resolved again and the next address tried.
+- Everything the menu does is an option too: `--status`, `--start`, `--stop [-y]`, `--permanent TUNNEL on|off`;
+  `--proxy TUNNEL` shows one proxy.
+- `--stop` and *Stop* end your programs in the tunnel first, and ask before they do.
+- Stopping a tunnel that is still starting ends the start instead of waiting for it.
+- Configurations with a name that cannot be used are reported instead of ignored.
 
 ### Changed
 
-- The menu fits the width of the terminal and uses only ASCII outside a UTF-8 locale.
+- A new menu: a list and one screen per tunnel, always with the same actions in the same order. It stays there after an
+  action, shows what it waits for, cancels a slow start with Ctrl+C, scrolls, fits narrow terminals, uses only ASCII
+  outside a UTF-8 locale and leaves the terminal as it was.
+- Permanent tunnels come up without a network at boot and connect later, instead of failing.
+- A proxy connection no longer takes down a permanent or hand-started tunnel of the same exclusive group, and nslanes says
+  when a tunnel went down for another.
+- `--help` is short; the details are in `man nslanes`. Mistyped options get a hint, also `nslanes TUNNEL -6 PROGRAM`.
+- Errors come as notifications only when nslanes has no terminal at all, not when just standard error is redirected.
 - OpenVPN: `verb 0` counts as 1 and `mute` is off, so that the log says what happens.
 
 ### Fixed
 
+Tunnels:
+
+- A script with several short commands could fail: systemd refuses more than five starts of a tunnel within 10 seconds.
 - A tunnel that starts slowly (an OpenVPN server that does not answer, up to 90 s) held up every other tunnel.
-- `nslanes TUNNEL -6 PROGRAM` says that the option goes before the tunnel.
-- A tunnel switched to permanent just as the watcher was taking it down for being idle stayed down.
-- `-4`/`-6` could be refused when two programs asked for the first self-test after boot at the same time.
-- Names of programs could send control characters to the terminal through the overview.
-- Names stopped resolving in a running program when the main network's `resolv.conf` was replaced (another Wi-Fi,
-  NetworkManager or systemd-resolved): the program lost the tunnel's own one. It comes back within about 2 seconds, also
-  in programs that live on after the one that started them.
-- With an error in `nslanes.conf` a tunnel that was stopped stayed up, though systemd called it down, and nslanes blamed
-  sudo instead of naming the error.
-- Without a terminal (`2>file`, a menu, a script) a program's standard error came only after it had ended, and not at all
-  when nslanes was killed. A program's own exit status 125 is passed on there too.
+- After a start or a program was interrupted with Ctrl+C, an on-demand tunnel could stay up for ever, and a second tunnel
+  of the same exclusive group could run beside it.
+- An on-demand tunnel whose configuration was removed while it ran stayed up, and no tunnel without one could be stopped.
+- A tunnel switched to permanent just as it was going down for being idle stayed down.
+- A refused *permanent* in an exclusive group left the other tunnel no longer permanent.
+- With an error in `nslanes.conf` a stopped tunnel stayed up, its proxy was started over and over, and nslanes blamed sudo.
+  Now the error is named, tunnels go down and the proxy closes connections.
+- When the proxy could not start with its tunnel (its port taken), nothing said so.
+- WireGuard: a tunnel whose `AllowedIPs` contain the network of its own `Address` (`10.0.0.2/24`) did not start.
 - OpenVPN: certificates with a readable copy before them (easy-rsa) and a comment after `remote`, `proto` or `verb` were
   refused.
-- WireGuard: a tunnel whose `AllowedIPs` contain the network of its own `Address` (`10.0.0.2/24`) did not start.
-- A start interrupted with Ctrl+C went on, nothing took that on-demand tunnel down any more, and a second tunnel of the
-  same exclusive group could run beside it.
-- A refused *permanent* in an exclusive group left the other tunnel no longer permanent.
+- Network ports: the list and the tunnel could read `SHARE=` differently.
 - Other files of yours in `/etc/netns/TUNNEL/` were deleted when the tunnel went down.
-- `nslanes --proxy TUNNEL on` from a shell in a tunnel could choose a port that is taken in the main network.
+
+Programs in a tunnel:
+
+- Names stopped resolving in a running program when the main network's `resolv.conf` was replaced (another Wi-Fi,
+  NetworkManager or systemd-resolved). They work again within about 2 seconds.
+- Without a terminal (`2>file`, a script) a program's standard error came only after it had ended, and not at all when
+  nslanes was killed. A program's own exit status 125 is passed on there too.
 - `nslanes TUNNEL PROGRAM` ended with 130 after Ctrl+C also when the program went on and ended with a status of its own.
 - Environment variables that are not valid UTF-8 were missing in the program; a program with `=` in its path did not run.
+- `-4`/`-6` could be refused when two programs asked for the first self-test after boot at the same time, and stayed
+  refused until the next boot when it failed once.
+
+Menu and options:
+
+- Keys such as F5 ran an action in the menu.
+- Names of programs could send control characters to the terminal through the overview.
+- `nslanes --proxy TUNNEL on` from a shell in a tunnel could choose a port that is taken in the main network.
 - `nslanes --proxy` said that no proxy is on when the helper could not be asked.
-- When the proxy could not start with its tunnel (its port taken), an on-demand tunnel stayed up for ever. The menu says now
-  that the proxy did not start.
-- With an error in `nslanes.conf` the proxy was started over and over; now it closes connections.
-- `-4`/`-6` stayed refused until the next boot when the self-test failed once.
 
 ### Security
 
+- A program in a tunnel could pass itself off as the tunnel's proxy (with a forged process name) and get the proxy
+  connections of other users.
+- The environment of a program was visible to every user in `ps` for a moment at its start.
+- WireGuard: a mistyped key was written to the journal.
+- OpenVPN: a server could raise the log level (`verb`) until OpenVPN wrote the session's keys to the journal.
 - OpenVPN: with a comment after the tag of a block (`<key> # mine`), or a tag in capitals, parts of the key, or the user
   name and password, were written to the journal as directives left out. The comment is accepted now; a line that starts
   with `<` and does not begin a block is refused.
 - Programs in a tunnel could ask names outside it (systemd-resolved, mdns) after the main network's `nsswitch.conf` had
-  been replaced while they ran, for example by a package upgrade: now for about 2 seconds at most.
-- The same with a `hosts:` line in `/etc/nsswitch.conf` that is indented or has a space before the colon.
+  been replaced while they ran, for example by a package upgrade: now for about 2 seconds at most. The same with a `hosts:`
+  line there that is indented or has a space before the colon.
+- Name lookups in a tunnel no longer leave through nscd (`/run/nscd/socket`) when the machine runs one.
 - Firefox: the check whether a profile already runs outside the tunnel failed when a symlink leads to the profile; the
   window could open there.
-- Name lookups in a tunnel no longer leave through nscd (`/run/nscd/socket`) when the machine runs one.
+- The README's security notes now say that a host firewall does not protect programs that listen in a tunnel: its
+  namespace has none.
 
 ## [0.3.0] – 2026-12-22
 

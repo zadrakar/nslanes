@@ -4,7 +4,7 @@
 > See also: `ip-netns`, `wg`, `openvpn`.
 > More information: <https://github.com/zadrakar/nslanes>.
 
-- Show the tunnels in a live menu (start, stop, proxy, shell and more):
+- Open the menu of the tunnels (start, stop, proxy, shell and more):
 
 `nslanes`
 
@@ -12,11 +12,7 @@
 
 `nslanes {{tunnel}} {{curl https://ipinfo.io}}`
 
-- Open a shell in a tunnel:
-
-`nslanes {{tunnel}}`
-
-- Open Firefox with its own profile in a tunnel:
+- Open Firefox with its own profile in a tunnel (without a command: a shell):
 
 `nslanes {{tunnel}} firefox`
 
@@ -24,14 +20,18 @@
 
 `nslanes {{-4|-6}} {{tunnel}} {{command}}`
 
+- Show the tunnels with their state, proxies and programs:
+
+`nslanes --status`
+
+- Bring a tunnel up until it is stopped, or end the programs in it and take it down:
+
+`nslanes {{--start|--stop}} {{tunnel}}`
+
+- Keep a tunnel up now and after every boot, or no longer start it at boot:
+
+`nslanes --permanent {{tunnel}} {{on|off}}`
+
 - Switch a SOCKS5 proxy into a tunnel on 127.0.0.1 on or off:
 
 `nslanes --proxy {{tunnel}} {{on|off}}`
-
-- List the proxies that are on, with their ports:
-
-`nslanes --proxy`
-
-- Use a network port only for nslanes, or share it with the main network:
-
-`nslanes --port {{tunnel}} {{keep|share}}`
