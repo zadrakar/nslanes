@@ -85,6 +85,7 @@ Programs in a tunnel:
 Menu and options:
 
 - Keys such as F5 ran an action in the menu.
+- Ctrl+C in the menu could, rarely, leave the terminal without echo.
 - The menu now and then lost a key pressed just as it was about to redraw, and the next one counted for another screen.
 - Names of programs could send control characters to the terminal through the overview.
 - `nslanes --proxy TUNNEL on` from a shell in a tunnel could choose a port that is taken in the main network.

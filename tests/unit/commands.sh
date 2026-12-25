@@ -162,6 +162,14 @@ running "$pid" || complain '--stop asks: the program was ended after a no'
 asks ''; is '--stop asks, Enter is a no' 1 "$rc"
 asks y; is '--stop asks, yes: status' 0 "$rc"; has '--stop asks, yes' 'home is down' "$out"
 
+# --- the menu ends in the middle of a loop that reads something else (Ctrl+C): the terminal is as before ---
+{ sed -n '/^menu_resume() /,/^}/p' "$here/src/client/40-menu.sh"
+  echo 'before=$(stty -g)
+( tty_saved=$before; trap menu_suspend EXIT; menu_resume; while read -r _; do exit 0; done <<<x ); echo "rc=$?"
+[[ $(stty -g) == "$before" ]] && echo restored'; } >"$T/ends"
+out=$(script -qec "bash $T/ends" /dev/null </dev/null | tr -d '\r')
+is 'the menu ends inside a loop' "rc=0 restored" "$(grep -oE 'rc=.*|restored' <<<"$out" | xargs)"
+
 # --- proxies and ports ---
 n --proxy; is '--proxy, none is on' '0|no proxy is on (nslanes --proxy TUNNEL on)' "$rc|$out"
 n --proxy home; is '--proxy of one that is off' 'the proxy of home is off (nslanes --proxy home on)' "$out"

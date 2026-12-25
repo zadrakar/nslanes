@@ -36,16 +36,17 @@ show() {
     (( n < rows )) || n=$(( rows - 1 ))
     for l in "${scr[@]:0:n}"; do out+=$l$'\e[K\r\n'; done
     footer_row=$(( n + 1 ))
-    printf '%s' "$out"
+    # Ctrl+C can interrupt the writing: not worth a word, the menu ends or draws again
+    printf '%s' "$out" 2>/dev/null || true
     show_footer dim "$1"
-    printf '\e[J'    # what is left of the old screen: only after the keys, or their line would blink
+    printf '\e[J' 2>/dev/null || true    # what is left of the old screen: only after the keys, or their line would blink
     scr=()
 }
 show_footer() {
     to_plain " $2"
     line=''
     cell "$1" $(( ${#plain} < cols ? ${#plain} : cols - 1 )) "$plain"
-    printf '\e[%d;1H%s\e[K' "$footer_row" "$line"
+    printf '\e[%d;1H%s\e[K' "$footer_row" "$line" 2>/dev/null || true
     line=''
 }
 menu_ticker() {    # menu_ticker TEXT – in the background, until it is killed
@@ -315,7 +316,12 @@ term_size() {
 # the menu has the terminal's other screen: what was on it before is there again afterwards
 # (no Ctrl+Z, Ctrl+\\: the terminal would stay as it is now)
 menu_resume()  { stay=''; stty -echo -icanon susp undef quit undef min 1 time 0; printf '\e[?1049h\e[?25l\e[H\e[2J'; }
-menu_suspend() { stay=1; printf '\e[?1049l\e[?25h'; stty "$tty_saved"; }
+menu_suspend() {
+    stay=1; printf '\e[?1049l\e[?25h'
+    # Ctrl+C in the middle of a "while read … done <<<": the EXIT trap runs with the loop's standard input
+    [[ -t 0 ]] || exec </dev/tty
+    stty "$tty_saved"
+}
 
 draw_menu() {    # draw_menu [TUNNEL]
     term_size
