@@ -123,6 +123,9 @@ case $* in
     stop*)    rm -f "$t/units/$u" ;;
 esac
 S
+# the group nslanes need not exist here
+stand_in chgrp <<<'[[ $1 == nslanes ]]'
+stand_in install <<<'[[ "$1 $2 $3 $4 $5" != "-d -m 0750 -g nslanes" ]] || set -- -d -m 0750 "${@:6}"; exec /usr/bin/install "$@"'
 for c in dhcpcd openvpn; do stand_in $c <<<"$log"; done
 
 # fresh – nothing is there yet

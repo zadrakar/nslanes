@@ -32,7 +32,7 @@ cleanup() {
     tm kill-server 2>/dev/null
     local p
     while read -r p; do kill "$p" 2>/dev/null; done < <(cat "$T"/progs/* 2>/dev/null)
-    rm -rf "${T:?}"
+    rm -rf "${T:?}" 2>/dev/null || { sleep 1; rm -rf "${T:?}"; }    # tmux and the menu may still be ending
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -99,7 +99,13 @@ settle() {
     problem "the menu shows nothing to do for 13 s"
 }
 
-whole() { [[ $(grep -c '[^ ]' <<<"$screen") == "$(tm capture-pane -pJ | grep -c '[^ ]')" ]]; }
+# A wrapped line reaches the last column. tmux alone does not tell: it still calls a line wrapped that was wrapped once
+# (drawn for the width before a resize) and has a shorter one in its place now.
+whole() {
+    local line
+    [[ $(grep -c '[^ ]' <<<"$screen") != "$(tm capture-pane -pJ | grep -c '[^ ]')" ]] || return 0
+    while IFS= read -r line; do (( ${#line} < cols )) || return 1; done <<<"$screen"
+}
 look() {    # what holds for every screen
     local first names n
     [[ $(tm display-message -p '#{alternate_on} #{cursor_flag}') == '1 0' ]] || problem "not on its own screen, or with a cursor"
