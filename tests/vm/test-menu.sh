@@ -154,6 +154,83 @@ check 'and nothing of the menu' gone 'TUNNEL +TYPE'
 key 'stty -a | tr " ;" "\n\n" | grep -xE -- "-?(echo|icanon)" | xargs echo tty:' Enter
 sees 'the settings of the terminal are back' 'tty: icanon echo'
 expect 'the cursor is visible' '^1' -- tm display-message -p -t m '#{cursor_flag}'
+echo '##### Firefox (a stand-in: it only has to run in the tunnel and end when told to)'
+cat >/usr/local/bin/firefox <<'EOF'
+#!/bin/bash
+if [[ $1 == -CreateProfile ]]; then
+    mkdir -p ~/.mozilla/firefox/p
+    printf '[Profile0]\nName=%s\nIsRelative=1\nPath=p\n' "$2" >~/.mozilla/firefox/profiles.ini
+    exit
+fi
+echo "$*" >~/firefox.args
+readlink /proc/self/ns/net >~/firefox.net
+while :; do sleep 1; done
+EOF
+chmod 755 /usr/local/bin/firefox
+key 'clear; DISPLAY=:99 nslanes' Enter
+sees 'the list again' 'TUNNEL +TYPE'
+key 3
+sees 'Firefox is offered' '2 +Firefox +starts the tunnel, profile "nslanes"'
+key 2
+sees 'Firefox runs' '✔ Firefox runs in test' 20
+sees 'it is among the programs' 'running in it: firefox'
+# shellcheck disable=SC2016    # expanded by the tester's shell
+# as the tester: SELinux does not let root's ip, started from a service, look into another process
+expect_T 'in the tunnel' 'net:\[[0-9]+\] same' 'n="net:[$(stat -L -c %i /run/netns/test)]"; echo "$n $([ "$n" = "$(cat ~/firefox.net)" ] && echo same)"'
+expect 'with a profile of its own' '^-P nslanes' -- cat /home/tester/firefox.args
+expect 'which keeps its window here' 'disable-workspace-management' -- cat /home/tester/.mozilla/firefox/p/user.js
+key 4
+sees 'Stop asks because of it' 'Stop test\? This ends firefox\.'
+key y
+sees 'both are gone' '✔ test is down' 15
+expect 'Firefox has ended' 'rc=1' -- pgrep -u tester -x firefox
+key Escape
+
+echo '##### Share port: sudo with a password'
+# the name decides: the rule of nslanes comes later and stays without a password
+# (openSUSE asks for the password of root instead: targetpw)
+printf 'Defaults:tester !targetpw\ntester ALL=(ALL:ALL) ALL\n' >/etc/sudoers.d/40-tester; chmod 440 /etc/sudoers.d/40-tester
+echo 'tester:Heslo-123' | chpasswd
+key 5
+sees 'the port is not shared' '7 +Share port +\[ \]'
+key 7
+sees 'sudo asks' 'nslanes --port absent share – sudo may ask for your password' 10
+sees 'for the password' '[Pp]assword.*:'
+key C-c
+sees 'Ctrl+C there: back in the menu, nothing changed' '7 +Share port +\[ \]' 10
+key 7
+sees 'sudo asks again' '[Pp]assword.*:' 10
+key 'Heslo-123' Enter
+sees 'the password: shared' '7 +Share port +\[x\]' 15
+check 'the password is not on the screen' gone 'Heslo'
+key 7
+sees 'and back (sudo remembers)' '7 +Share port +\[ \]' 15
+key Escape
+
+echo '##### the configuration of the tunnel on the screen is removed'
+key 4
+sees 'the tunnel is open' 'wrong +WireGuard'
+rm /etc/nslanes/tunnels/wrong.conf
+sees 'back in the list' 'TUNNEL +TYPE'
+check 'without it' gone 'wrong +wg'
+expect 'it still runs' '^active' -- systemctl is-active nslanes@wrong
+expect_T 'and can be stopped' 'wrong is down.*rc=0' 'nslanes --stop -y wrong'
+printf 'wrong name\n' >/etc/nslanes/tunnels/Not_Good.conf
+sees 'a new file nslanes cannot use is said' 'Not_Good\.conf is not used'
+rm /etc/nslanes/tunnels/Not_Good.conf
+
+echo '##### the terminal is closed while a tunnel starts'
+key 2
+sees 'the silent tunnel again' 'silent +OpenVPN'
+pause=3 key 3
+expect 'it is starting' '^activating' -- systemctl is-active nslanes@silent
+tm kill-server
+wait_for 20 is_down silent
+expect 'the start is taken back' '^(inactive|failed)' -- systemctl is-active nslanes@silent
+no_menu() { ! pgrep -u tester -f '/nslanes( |$)'; }
+wait_for 10 no_menu
+check 'nothing of the menu is left' no_menu
+r pgrep -a -u tester
 failed_units nslanes@nowhere.service nslanes@absent.service nslanes@silent.service
 denials
 end_test

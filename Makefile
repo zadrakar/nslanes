@@ -2,7 +2,8 @@
 #
 #   make check                      all checks that need no root and no VM, several at once: shellcheck, syntax, the
 #                                   options in all their lists, the manual page, the units, the tests in tests/unit,
-#                                   tests/menu, tests/watch and tests/ovpn; one alone: make check-lint … (see CHECKS)
+#                                   tests/menu, tests/completions, tests/watch and tests/ovpn; one alone:
+#                                   make check-lint … (see CHECKS)
 #   sudo make install               install to /usr/local, create the group nslanes, reload systemd
 #   sudo make uninstall             remove the installed files (keeps /etc/nslanes, proxy ports, enablement)
 #   make check-installed            exit 1 when an installed file differs from this tree
@@ -51,12 +52,12 @@ FILES = $(BINDIR)/nslanes $(HELPER) \
 CLIENT_SRC = $(sort $(wildcard src/client/*.sh))
 HELPER_SRC = $(sort $(wildcard src/helper/*.sh))
 SCRIPTS = completions/nslanes.bash $(wildcard tools/*)
-TESTS = $(wildcard tests/vm/*.sh tests/unit/*.sh tests/menu/*.sh tests/watch/*.sh tests/ovpn/*.sh)
+TESTS = $(wildcard tests/vm/*.sh tests/unit/*.sh tests/menu/*.sh tests/completions/*.sh tests/watch/*.sh tests/ovpn/*.sh)
 
 lint_parts = { echo '\#!/bin/bash'; for f in $(1); do echo ". $$f"; done; } | $(SHELLCHECK) -x -a -
 
 # The parts of make check; the longest first, so that it does not run alone at the end
-CHECKS = check-watch check-menu check-ovpn check-helper check-client check-units check-lint check-lint-client \
+CHECKS = check-monkey check-watch check-menu check-completions check-ovpn check-helper check-client check-units check-lint check-lint-client \
 	check-lint-helper check-syntax check-options check-man
 
 .PHONY: all version install-files install uninstall check-installed check $(CHECKS) release-check
@@ -174,6 +175,11 @@ check-helper:
 	@tests/unit/helper.sh
 check-menu:
 	@tests/menu/render.sh
+# random keys against the whole menu in tmux; more of them, or a seed again: tests/menu/monkey.sh STEPS SEED…
+check-monkey:
+	@tests/menu/monkey.sh
+check-completions:
+	@tests/completions/tab.sh
 check-watch:
 	@tests/watch/sim.sh
 check-ovpn:
