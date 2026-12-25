@@ -34,7 +34,7 @@ load_tunnels() {
     done <<<"$list"
     tunnels+=("${ports[@]}")
 }
-tunnels_changed() { stat -c '%Y %i' "$conf_dir" 2>/dev/null || true; }
+tunnels_changed() { stat -c '%y %i' "$conf_dir" 2>/dev/null || true; }
 no_tunnels="there are no tunnels yet. Copy a configuration from your VPN provider: \
 sudo install -m 600 FILE.conf $conf_dir/NAME.conf (OpenVPN: NAME.ovpn) – NAME: at most 12 characters, a-z 0-9 -"
 # need_tunnel NAME – ends nslanes when there is none of this name; loads the tunnels
@@ -79,7 +79,7 @@ load_state() {
 
 # load_word TUNNEL – st_word, st_level and st_detail from the unit's state and the file its main process keeps
 load_word() {
-    local t=$1 word level=warn detail=''
+    local t=$1 word level=warn detail='' plain
     if [[ ${types[$t]} == conflict ]]; then
         word='2 files' level=bad detail="several files in $conf_dir are called $t – keep one of them"
     else
@@ -105,7 +105,8 @@ load_word() {
             *)                    word=down level=off ;;
         esac
     fi
-    st_word[$t]=$word st_level[$t]=$level st_detail[$t]=${detail//[![:print:]]/?}
+    to_plain "$detail"
+    st_word[$t]=$word st_level[$t]=$level st_detail[$t]=$plain
 }
 
 # load_health TUNNEL – how a running tunnel does, from the file its unit's main process keeps (KEY=value, read, never

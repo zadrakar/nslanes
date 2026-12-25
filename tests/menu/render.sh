@@ -246,6 +246,22 @@ check_items() {    # the texts tell what the action does now
     tunnel_items xy; [[ ${items[6]} == port-keep ]] || complain "xy is shared: ${items[*]}"
     tunnel_items lab; [[ ${items[6]} == port-share ]] || complain "lab is not shared: ${items[*]}"
 }
+check_question() {    # both keys are always there: the programs are shortened first, then the question
+    local t
+    for t in a twelve-chars; do
+        for l in "$long" zsh; do
+            footer_row=1
+            menu_confirm "Stop $t? This ends " "$l" . <<<y >"$tmp/raw" || complain "y is not a yes"
+            foot=$(sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$tmp/raw")
+            to_plain 'y yes · n no'
+            [[ $foot == " Stop $t?"*"  $plain" ]] || complain "a question without its keys or its tunnel: $foot"
+            (( ${#foot} < cols )) || complain "a question of ${#foot} characters: $foot"
+            (( cols < 60 )) || [[ $foot == *"This ends ${l:0:3}"*".  "* ]] || complain "a question without the programs: $foot"
+        done
+    done
+    menu_confirm "Stop a? This ends " zsh . <<<n >/dev/null && complain "n is a yes"
+    return 0
+}
 check_foreign() {    # whatever a server says (names of programs are cleaned when they are read: tests/unit/client.sh)
     local esc=$'\e[2J\e]0;x\a\r\n\x01\xc2\x9b'    # the last one: U+009B, the same as Esc [
     all_kinds
@@ -319,6 +335,12 @@ LIST
     [[ $p == "''" ]] || complain "no key in time: $p"
     p=$(read_key 5 </dev/null; echo "$key")
     [[ $p == eof || $(read_key 5 </dev/null; echo "$key") == eof ]] || complain "the end of the input: '$p'"
+    # a key that comes just as the time is up: read reports the time-out, but has the key
+    for p in $'\e|esc' $'\r|enter' 'q|q'; do
+        [[ $(late=${p%|*}
+             read() { [[ -n $late ]] || { builtin read -r "$@"; return; }; printf -v "${!#}" %s "$late"; late=''; return 142; }
+             read_key 0.5 < <(sleep 0.5); echo "$key") == "${p#*|}" ]] || complain "a key at the last moment is lost: ${p#*|}"
+    done
     p=$(feed 'abc\e[A' | { sleep 0.1; drop_keys; read_key 1; echo "$key"; })
     [[ $p == eof ]] || complain "drop_keys left $p"
 }
@@ -362,6 +384,7 @@ case $what in
         msgs=("bad $sign_bad $long"); rows=24; check_tunnel
         check_items
         check_messages
+        check_question
         check_foreign
         # too small for anything: only that is said
         all_kinds; rows=13; draw draw_menu; text_has 'too small' || complain "13 lines are not refused"

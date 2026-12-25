@@ -56,9 +56,20 @@ menu_ticker() {    # menu_ticker TEXT – in the background, until it is killed
         sleep 1
     done
 }
+# menu_confirm QUESTION [LIST END] – the keys are always there: LIST is shortened first, then the whole question
 menu_confirm() {
+    local question keys='  y yes · n no' list=${2:-} end=${3:-} room
     stay=1 cancelled=''
-    show_footer warn "$1  y yes · n no"
+    to_plain "$1"; question=$plain
+    to_plain "$list"; list=$plain
+    room=$(( cols - 2 - ${#keys} ))    # a space before it, the last column stays free
+    (( room > 0 )) || room=0
+    if (( ${#question} + ${#list} + ${#end} > room && ${#question} + ${#end} + 4 <= room )); then
+        fit $(( room - ${#question} - ${#end} )) "$list"; list=$fitted
+    fi
+    question+=$list$end
+    if (( ${#question} > room )); then fit "$room" "$question"; question=$fitted; fi
+    show_footer warn "$question$keys"
     while :; do
         read_key 0.5
         [[ -z $cancelled ]] || key=n    # Ctrl+C
@@ -69,23 +80,24 @@ menu_confirm() {
 
 # read_key SECONDS – sets key: up, down, left, right, enter, esc, a character, other, eof (the terminal is gone, or
 # Ctrl+D), or nothing (none in time). An arrow is Esc [ A or Esc O A, other keys are longer (F5: Esc [ 1 5 ~): read to the end,
-# otherwise the 5 would count as a key. Over ssh the bytes may arrive apart.
+# otherwise the 5 would count as a key. Over ssh the bytes may arrive apart. When a byte comes just as the time is up, read
+# fails and has it all the same: it counts.
 key=''
 read_key() {
     local c seq='' code
     key=''
-    IFS= read -rsn1 -d '' -t "$1" key || { (( $? > 128 )) || key=eof; return 0; }
+    IFS= read -rsn1 -d '' -t "$1" key || { (( $? > 128 )) || key=eof; [[ -n $key ]] || return 0; }
     case $key in
         $'\n'|$'\r')      key=enter ;;
         $'\x04')          key=eof ;;
         $'\e')
             key=esc
-            IFS= read -rsn1 -d '' -t 0.3 c || return 0
+            IFS= read -rsn1 -d '' -t 0.3 c || [[ -n $c ]] || return 0
             key=other
             if [[ $c == O ]]; then
                 IFS= read -rsn1 -d '' -t 0.3 seq || true
             elif [[ $c == '[' ]]; then
-                while IFS= read -rsn1 -d '' -t 0.3 c; do
+                while IFS= read -rsn1 -d '' -t 0.3 c || [[ -n $c ]]; do
                     seq+=$c
                     printf -v code '%d' "'$c"
                     (( code < 64 || code > 126 )) || break

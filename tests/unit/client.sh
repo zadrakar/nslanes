@@ -303,5 +303,11 @@ errors 'no notification service' 1 'DISPLAY=:0; notify-send() { return 1; }' die
 is 'with a terminal: no notification' '' "$(DISPLAY=:0 script -qec "bash -c '
     . src/client/00-header.sh; notify-send() { echo notified; }; notify x 2>/dev/null </dev/null'" /dev/null </dev/null)"
 
+# --- the menu notices every change of the configurations, also a second one within the same second ---
+conf_dir=$t/changes; mkdir "$conf_dir"
+while (( 10#${EPOCHREALTIME#*[.,]} > 500000 )); do sleep 0.05; done    # not over the end of the second
+: >"$conf_dir/a.conf"; before=$(tunnels_changed); sleep 0.1; : >"$conf_dir/b.conf"
+[[ $(tunnels_changed) != "$before" ]] || complain 'a second new configuration within one second is not noticed'
+
 (( bad )) || echo "client ok"
 exit "$bad"

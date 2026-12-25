@@ -13,12 +13,13 @@ report() {
     else echo "nslanes: $plain" >&2; fi
 }
 
-# confirm QUESTION – only y is a yes. Without a terminal nobody can answer: no.
+# confirm QUESTION [LIST END] – only y is a yes. Without a terminal nobody can answer: no. LIST (of programs) comes between
+# QUESTION and END; the menu shortens it to one line.
 confirm() {
     local answer=''
-    if [[ -n $in_menu ]]; then menu_confirm "$1"; return; fi
+    if [[ -n $in_menu ]]; then menu_confirm "$@"; return; fi
     [[ -t 0 && -t 2 ]] || return 1
-    read -rp "$1 [y/N] " answer || true
+    read -rp "$1${2:-}${3:-} [y/N] " answer || true
     [[ ${answer,,} == @(y|yes) ]]
 }
 
@@ -108,7 +109,7 @@ do_stop() {
             report bad "in $t runs: ${st_progs[$t]} – to end that too: nslanes --stop -y $t"
             return 1
         fi
-        confirm "Stop $t? This ends ${st_progs[$t]}." || return 1
+        confirm "Stop $t? This ends " "${st_progs[$t]}" . || return 1
     fi
     [[ -z ${st_progs[$t]:-} ]] || end_programs "$t" "$yes" || return 1
     root_action "stopping $t" stop "$t" || { report bad "$err"; return 1; }
@@ -138,7 +139,7 @@ end_programs() {
     (( left )) || return 0
     load_state
     [[ -n ${st_progs[$t]:-} ]] || return 0
-    if [[ -n $yes ]] || confirm "Still running: ${st_progs[$t]}. Kill?"; then
+    if [[ -n $yes ]] || confirm "Still running: " "${st_progs[$t]}" ". Kill?"; then
         for pid in $(pids_in "$t"); do kill -KILL "$pid" 2>/dev/null || true; done
         sleep 0.3
         return 0
