@@ -99,8 +99,10 @@ if [[ ${1:-} == @(--inside|--inside-shell) ]]; then
     fi
     for nsl_n in $(compgen -e); do export -n "${nsl_n?}"; done
     nsl_rest=()
-    nsl_own='^(_|nsl_.*|BASH.*|COMP_.*|DIRSTACK|EPOCH.*|E?UID|EXECIGNORE|FUNC.*|GROUPS|HISTCMD|IFS|LANG|LC_.*|LINENO'
-    nsl_own+='|OPT.*|PIPESTATUS|POSIXLY_CORRECT|PPID|S?RANDOM|SECONDS|SHELLOPTS|SHLVL)$'
+    # exact names where they are few: OPTIONS_TOKEN or COMP_KEY_ID may well be secrets
+    nsl_own='^(_|nsl_.*|BASH(OPTS|PID|_.*)?|COMP_(CWORD|KEY|LINE|POINT|TYPE|WORDBREAKS|WORDS)|DIRSTACK|EPOCH(REALTIME|SECONDS)'
+    nsl_own+='|E?UID|EXECIGNORE|FUNC(NAME|NEST)|GROUPS|HISTCMD|IFS|LANG|LC_.*|LINENO'
+    nsl_own+='|OPT(ARG|ERR|IND)|PIPESTATUS|POSIXLY_CORRECT|PPID|S?RANDOM|SECONDS|SHELLOPTS|SHLVL)$'
     for nsl_v in "${nsl_vars[@]}"; do
         nsl_n=${nsl_v%%=*}
         if [[ $nsl_n =~ ^[A-Za-z_][A-Za-z0-9_]*$ && ! $nsl_n =~ $nsl_own ]]; then export "${nsl_v?}"

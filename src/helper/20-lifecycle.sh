@@ -7,11 +7,14 @@ prepare_run_dir() {
 # lock TUNNEL – one lock per tunnel, or per exclusive group: a start can take long (OpenVPN whose server does not
 # answer: 90 s) and must not hold up the other tunnels. The files are in a root-only directory: anyone who can open one
 # could hold the lock. Whoever has it is done after the longest start (90 s); a caller that waits longer gives up.
+# Ctrl+Z is ignored meanwhile, also by the commands it runs: a stopped helper would hold the lock until somebody
+# continues it.
 lock_fd='' shared_fd=''
 try_lock() {
     local key
     key=$(group_of "$1")
     prepare_run_dir
+    trap '' TSTP
     exec {lock_fd}>"$runs_dir/.lock.${key:-$1}"
     flock -n "$lock_fd" || flock -w 1.5 "$lock_fd" || lock_wait "$1" || { unlock; return 1; }
 }
@@ -39,7 +42,7 @@ lock_stopping() {
     lock "$1"
 }
 lock() { try_lock "$1" || die "another nslanes command is still busy with $1 – try again later"; }
-unlock() { exec {lock_fd}>&-; }
+unlock() { exec {lock_fd}>&-; trap - TSTP; }
 # shared_lock, shared_unlock – for what all tunnels share (the ports of the proxies, NetworkManager's list): only for a
 # moment, and always after the tunnel's own lock, never the other way round
 shared_lock()   { prepare_run_dir; exec {shared_fd}>"$runs_dir/.lock"

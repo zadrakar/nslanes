@@ -101,6 +101,9 @@ refuses 'more in remote' "client${nl}remote a 1 udp x" 'not a server address'
 refuses 'credentials missing' "$base${nl}auth-user-pass" 'user name and password'
 : >"$t/conf/x.auth"
 takes 'credentials only from TUNNEL.auth' "$base${nl}auth-user-pass /etc/shadow" "auth-user-pass $t/conf/x.auth"
+[[ $msg != *'is not used'* ]] || complain "TUNNEL.auth is used, but: $msg"
+run "$base"; [[ $msg == *'x.auth is not used'* ]] || complain "TUNNEL.auth is not used, and nobody says so: $msg"
+rm -f "$t/run/ovpn/x.conf"; (umask 0; ovpn_sanitise x) 2>/dev/null; [[ $(stat -c %a "$t/run/ovpn/x.conf") == 600 ]] || complain "others can read the copy: $(stat -c %a "$t/run/ovpn/x.conf")"
 without 'not the file it names' "$base${nl}auth-user-pass /etc/shadow" shadow
 
 # random mixtures of pieces of the above: whatever comes out must be safe

@@ -171,6 +171,12 @@ if systemctl -q is-active NetworkManager; then      # a port NetworkManager mana
     nm_ports 52:54:00:12:34:57
     r nmcli -t -f DEVICE,STATE device
     expect_T 'refused: a port NetworkManager manages' 'NetworkManager manages.*rc=1' 'nslanes nodhcp true'
+    # connected, but without any address or route that would show that it is in use
+    r nmcli -w 10 connection add type ethernet ifname "$p3" con-name nslanes-bare ipv4.method disabled ipv6.method disabled
+    r nmcli -w 20 connection up nslanes-bare
+    expect 'NetworkManager has connected the port' '^100' -- nmcli -g GENERAL.STATE device show "$p3"
+    expect_T 'refused: a port NetworkManager has connected without an address' 'NetworkManager manages.*rc=1' 'nslanes nodhcp true'
+    r nmcli connection delete nslanes-bare
     nm_ports 52:54:00:12:34:57 52:54:00:12:34:58
     ip address flush dev "$p3"; ip link set "$p3" down
 fi

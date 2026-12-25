@@ -19,14 +19,13 @@ port_cmd() {
     port_say "$name" "$mode"
 }
 
-# port_plan TUNNEL share|keep|release [FILE LABEL] – which port it is and the list for NetworkManager afterwards; a
-# file with more than that list in it stops everything here, before anything changes. release: the tunnel is being
-# removed, its port leaves the list. With both locks held, up to port_apply.
-port_dev='' port_mac='' port_spec='' port_list=() port_had='' port_soft=''
+# port_plan TUNNEL share|keep – which port it is and the list for NetworkManager afterwards; a file with more than that
+# list in it stops everything here, before anything changes. With both locks held, up to port_apply.
+port_dev='' port_mac='' port_spec='' port_list=()
 port_plan() {
     local name=$1 mode=$2 d v line n=0 w other='' specs=() words=() comment_re='^[[:space:]]*(#.*)?$'
-    link_read "$name" "${@:3}"
-    port_dev='' port_mac='' port_list=() port_had=''
+    link_read "$name"
+    port_dev='' port_mac='' port_list=()
     # the port as it is now: in the main network, or in the tunnel (recorded at its start)
     if [[ -n $link_dev ]]; then
         port_spec=interface-name:$link_dev port_dev=$link_dev
@@ -38,13 +37,12 @@ port_plan() {
     if [[ ( -z $port_mac || -z $port_dev ) && -r $tmp_dir/$name.port ]] && read -r d v _ <"$tmp_dir/$name.port"; then
         port_dev=${port_dev:-$d} port_mac=${port_mac:-$v}
     fi
-    # the same port by its other name: share and release remove both entries
+    # the same port by its other name: share removes both entries
     if [[ -n $link_dev && -n $port_mac ]]; then other=mac:$port_mac
     elif [[ -n $link_mac && -n $port_dev ]]; then other=interface-name:$port_dev; fi
 
     [[ -d /etc/NetworkManager ]] || return 0
     if [[ -e $nm_conf ]]; then
-        port_had=1
         while IFS= read -r line || [[ -n $line ]]; do
             n=$(( n + 1 ))
             [[ $line =~ $comment_re || $line =~ ^[[:space:]]*\[keyfile\][[:space:]]*$ ]] && continue
@@ -69,24 +67,22 @@ replace() {
     (umask 077; printf '%s' "$3" >"$tmp") && chmod "$2" "$tmp" && mv -fT "$tmp" "$1" || die "$1 cannot be written"
 }
 
-# port_apply TUNNEL share|keep|release – SHARE= in the tunnel's configuration (not for release) and the list
+# port_apply TUNNEL share|keep – SHARE= in the tunnel's configuration and the list
 port_apply() {
     local name=$1 mode=$2 conf=$conf_dir/$1.link line v c out='' had='' state n
-    if [[ $mode != release ]]; then
-        # the first SHARE= line, with its comment, or a new one at the end
-        if [[ $mode == share ]]; then v=yes; else v=no; fi
-        while IFS= read -r line || [[ -n $line ]]; do
-            if [[ $line =~ ^[[:space:]]*SHARE[[:space:]]*= ]]; then
-                [[ -z $had ]] || continue
-                had=1 c=
-                [[ $line != *'#'* ]] || c="    #${line#*#}"
-                line="SHARE=$v$c"
-            fi
-            out+=$line$'\n'
-        done <"$conf"
-        [[ -n $had ]] || out+="SHARE=$v"$'\n'
-        replace "$conf" 0600 "$out"
-    fi
+    # the first SHARE= line, with its comment, or a new one at the end
+    if [[ $mode == share ]]; then v=yes; else v=no; fi
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $line =~ ^[[:space:]]*SHARE[[:space:]]*= ]]; then
+            [[ -z $had ]] || continue
+            had=1 c=
+            [[ $line != *'#'* ]] || c="    #${line#*#}"
+            line="SHARE=$v$c"
+        fi
+        out+=$line$'\n'
+    done <"$conf"
+    [[ -n $had ]] || out+="SHARE=$v"$'\n'
+    replace "$conf" 0600 "$out"
 
     [[ -d /etc/NetworkManager ]] || return 0
     if (( ${#port_list[@]} )); then
@@ -95,7 +91,6 @@ port_apply() {
         out+=$'\n[keyfile]\n'"unmanaged-devices+=$(IFS=';'; echo "${port_list[*]}")"$'\n'
         replace "$nm_conf" 0644 "$out"
     else
-        [[ -n $port_had || $mode != release ]] || return 0
         rm -f -- "${nm_conf:?}"
     fi
     nm_running || return 0
@@ -104,19 +99,15 @@ port_apply() {
         state=$(nm_state "$port_dev")
         [[ -z $state || $state =~ ^(10|20|30)\  ]] || timeout 20 nmcli device disconnect "$port_dev" >/dev/null || true
     fi
-    if ! timeout 20 nmcli general reload conf; then
-        v="NetworkManager did not reload its configuration – sudo systemctl reload NetworkManager"
-        # add and remove have done their work by now
-        [[ -z $port_soft ]] || { warn "$v"; return 0; }
-        die "$v"
-    fi
+    timeout 20 nmcli general reload conf ||
+        die "NetworkManager did not reload its configuration – sudo systemctl reload NetworkManager"
     [[ -n $port_dev && -e /sys/class/net/$port_dev ]] || return 0
     if [[ $mode != keep ]]; then
         timeout 5 nmcli device set "$port_dev" autoconnect yes 2>/dev/null || true
     else
         for (( n = 0; n < 50; n++ )); do
             state=$(nm_state "$port_dev")
-            [[ -n $state && $state != 10* ]] || break
+            ! nm_leaves "$state" || break
             sleep 0.1
         done
     fi

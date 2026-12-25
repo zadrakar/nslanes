@@ -18,14 +18,16 @@ world() {
     chmod +x "$T/bin/nslanes"
 
     stand_in sudo <<'S'
+[[ ! -e $T/no-sudo ]] || exit 1
 [[ $1 != -n ]] || shift
 exec "$@"
 S
     stand_in notify-send <<<'exit 0'
     # what it does to a tunnel depends on its name: bad does not start, slow takes its time until Ctrl+C
     stand_in nslanes-helper <<'S'
-cmd=$1 t=${2:-}
-[[ $cmd == @(--version|list) ]] || echo "$*" >>"$T/calls"
+cmd=$1 t=${2:-} only=
+[[ $cmd != run || $t != -[46] ]] || { only=$t t=$3; shift; }
+[[ $cmd == @(--version|list|selftest) ]] || echo "${only:+only $only }$*" >>"$T/calls"
 there() { compgen -G "$T/tunnels/$t.*" >/dev/null || { echo "nslanes: unknown tunnel '$t'" >&2; exit 125; }; }
 up() {
     there
@@ -41,13 +43,14 @@ up() {
     printf 'state=ok\ndetail=handshake 1 s ago\nendpoint=192.0.2.1:51820\nhandshake=%s\n' "$EPOCHSECONDS" >"$T/run/health/$t"
 }
 case $cmd in
-    --version) echo "nslanes 0.0.0-test api 4" ;;
-    selftest)  printf -- '-4: ok\n-6: ok\n' ;;
+    --version) if [[ -e $T/old-helper ]]; then echo "nslanes 0.0.0-old api 3"; else echo "nslanes 0.0.0-test api 4"; fi ;;
+    selftest)  if [[ -e $T/no-ipv6 ]]; then printf -- '-4: ok\n-6: the kernel has no IPv6\n'; else printf -- '-4: ok\n-6: ok\n'; fi ;;
     list)      for f in "$T"/tunnels/*.*; do
                    [[ -e $f ]] || continue
                    n=${f##*/}; n=${n%.*}; share=; [[ ! -e $T/shared.$n ]] || share=share
-                   if [[ ! $n =~ ^[a-z0-9-]{1,12}$ ]]; then echo "! ${f##*/}"; else echo "$n ${f##*.} $share"; fi
-               done | sed 's/ conf / wg /' ;;
+                   files=("$T/tunnels/$n".*) type=${f##*.}; (( ${#files[@]} == 1 )) || type=conflict
+                   if [[ ! $n =~ ^[a-z0-9-]{1,12}$ ]]; then echo "! ${f##*/}"; else echo "$n $type $share"; fi
+               done | sed 's/ conf / wg /' | uniq ;;
     start)     up; : >"$T/run/held/$t" ;;
     stop)      # the client must have ended the programs first
                while read -r p; do [[ ! -e /proc/$p ]] || echo "STOPPED UNDER $p" >>"$T/calls"; done < <(cat "$T/progs/$t" 2>/dev/null)
@@ -65,6 +68,11 @@ esac
 S
     stand_in systemctl <<'S'
 if [[ $1 == show && $2 == -P ]]; then echo 0; exit; fi
+u=${*: -1} t=${u#*@}; t=${t%.*}
+case "$*" in
+    *is-active*nslanes@*)  grep -qx active "$T/active/$t" 2>/dev/null; exit ;;
+    *is-enabled*nslanes@*) [[ -e $T/enabled/$t ]]; exit ;;
+esac
 [[ $1 == show ]] || exit 1
 for u; do
     [[ $u == nslanes* ]] || continue

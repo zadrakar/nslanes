@@ -132,6 +132,8 @@ link_find() {
 nm_running() { command -v nmcli >/dev/null && [[ $(timeout 5 nmcli -t -g RUNNING general 2>/dev/null) == running ]]; }
 # nm_state DEVICE – NetworkManager's state of it: "10 (unmanaged)" …, or nothing
 nm_state() { timeout 5 nmcli -t -g GENERAL.STATE device show "$1" 2>/dev/null || true; }
+# nm_leaves STATE – unmanaged, or not known to it at all (100 is "connected")
+nm_leaves() { [[ -z $1 || $1 =~ ^10($|\ ) ]]; }
 
 # link_check TUNNEL – refuse a port that must not move: lo, a virtual device, Wi-Fi, a port of a bridge or bond, one that
 # carries VLANs or other devices, one the main network uses (a wrong DEVICE, or the network manager configured
@@ -154,7 +156,7 @@ link_check() {
         die "$dev carries a default route of the main network – the network manager must leave the port to nslanes: $fix"
     if nm_running; then
         state=$(nm_state "$dev")
-        [[ -z $state || $state == 10* ]] ||
+        nm_leaves "$state" ||
             die "NetworkManager manages $dev – it would configure the port whenever the tunnel is down: $fix"
     fi
     idx=$(<"$s/ifindex")

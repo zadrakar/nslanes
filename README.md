@@ -462,6 +462,8 @@ Report vulnerabilities privately – see [SECURITY.md](SECURITY.md).
 - When a program hands work to something running outside the tunnel, that work goes outside the tunnel:
   a link opened through `xdg-open` in your main browser, `systemd-run --user`, D-Bus activated services,
   desktop portals – anything reached through a Unix socket, which a network namespace does not separate.
+  Also a new `tmux` or `screen` window when their server already runs outside (`tmux -L NAME` starts one of its own in
+  the tunnel), and `ssh` with `ControlMaster` when a connection to that host is already open (`ssh -S none`).
 - When a file in `/etc` that a tunnel has its own version of (`resolv.conf`, `nsswitch.conf`) is replaced while a program
   runs – NetworkManager and systemd-resolved do that when the network changes, a package upgrade may – the kernel drops
   the tunnel's version from that program's view. nslanes puts it back within about 2 seconds; until then names may not

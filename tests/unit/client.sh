@@ -52,6 +52,16 @@ inside /usr/bin/env -0 >"$t/out"; same 'all kinds of variables' "$t/out"
 [[ ! -e $t/env ]] || complain '--inside: the file with the environment stays behind'
 environment=("${all[@]}" "${many[@]}")
 inside /usr/bin/env -0 >"$t/out"; same 'very many variables' "$t/out"
+# every variable bash treats in its own way, one at a time and with values it would not take
+for n in $(env -i /bin/bash --norc -ic 'compgen -v' 2>/dev/null) MAILCHECK COPROC READLINE_LINE READLINE_POINT histchars auto_resume PROMPT_COMMAND \
+    FIGNORE IGNOREEOF COMP_CWORD COMP_KEY COMP_LINE COMP_POINT COMP_TYPE COMP_WORDBREAKS COMP_WORDS OPTERR TEXTDOMAIN HISTSIZE HISTFILESIZE \
+    HISTTIMEFORMAT HISTIGNORE HISTCONTROL CHILD_MAX EXECIGNORE FUNCNEST EPOCHREALTIME BASH_XTRACEFD BASH_COMPAT BASH_ARGV0 GLOBSORT TIMEFORMAT LANGUAGE; do
+    for v in xyz ''; do
+        environment=("$n=$v")
+        inside /usr/bin/env -0 >"$t/out" 2>"$t/err"; same "$n='$v'" "$t/out"
+        [[ ! -s $t/err ]] || complain "--inside: $n='$v': $(<"$t/err")"
+    done
+done
 environment=(A=1)
 inside /usr/bin/env -0 >"$t/out"; same 'nothing that was not there' "$t/out"
 
@@ -78,7 +88,9 @@ inside /bin/sh -c 'exit 42'; is '--inside: the exit status' 42 "$?"
 # what is in the arguments everybody can see: only names bash cannot hold, or that mean something to it
 printf '#!/bin/bash -p\nprintf "%%s\\n" "$@" >"%s/seen"\n' "$t" >"$t/fake-env"; chmod +x "$t/fake-env"
 sed "s|exec /usr/bin/env |exec $t/fake-env |" src/client/00-header.sh >"$t/header"
-environment=(TOKEN=SECRET1 api_key=SECRET2 $'Multi=x\nSECRET3' AWS_SECRET=SECRET4 LANG=visible)
+environment=(TOKEN=SECRET1 api_key=SECRET2 $'Multi=x\nSECRET3' AWS_SECRET=SECRET4 LANG=visible
+    # like the names that mean something to bash, but others
+    OPTIONS_TOKEN=SECRET5 FUNCTION_KEY=SECRET6 COMP_API_KEY=SECRET7 EPOCH_KEY=SECRET8 BASHLY_TOKEN=SECRET9)
 inside /bin/true
 [[ -e $t/seen ]] || complain '--inside: the test does not see the arguments of env'
 has '--inside: the arguments of env' 'LANG=visible /bin/true' "$(xargs <"$t/seen")"
@@ -138,6 +150,57 @@ profiles nslane ''
 profiles '' ''
 printf '[Profile0]\nName=nslanes\nIsRelative=1\nPath=new\n' >"$t/xdg/mozilla/firefox/profiles.ini"
 xdg=$t/xdg profiles nslanes "$t/xdg/mozilla/firefox/new"
+
+# ff_prepare – which profile Firefox gets, and that it does not run already. A profile in use has a lock (a link to
+# "IP:+PID") and is among the files the process has open
+eval "$(declare -f ff_guard | sed "s|/proc/|$t/ffproc/|g")"
+p=$t/home/.mozilla/firefox/abc.nslanes; mkdir -p "$p" "$t/other profile"
+runs() {    # runs PROFILE-DIRECTORY TUNNEL [FAMILY] – Firefox runs with it, in that tunnel, "outside", or "unknown"
+    rm -rf "${t:?}/ffproc"; ln -sfn '127.0.0.1:+4242' "$1/lock"; runs_in=$2
+    mkdir -p "$t/ffproc/4242/fd"; ln -s "$1/places.sqlite" "$t/ffproc/4242/fd/7"
+    printf 'A=1\0%s' "${3:+NSLANES_IP=$3}" >"$t/ffproc/4242/environ"
+}
+prepare() {    # prepare ARGUMENTS… – sets rc and out: what is added to the arguments, or the error
+    out=$(
+        tunnel=warp family=${want_family:-} HOME=$t/home; unset XDG_CONFIG_HOME DISPLAY WAYLAND_DISPLAY; set -e
+        ip() { case $runs_in in outside) ;; unknown) return 1 ;; *) echo "$runs_in" ;; esac; }
+        firefox() {
+            echo "created $*" >>"$t/created"
+            [[ -z ${broken:-} ]] || return "$broken"
+            printf '[Profile9]\nName=%s\nIsRelative=1\nPath=made\n' "$2" >>"$HOME/.mozilla/firefox/profiles.ini"
+            mkdir -p "$HOME/.mozilla/firefox/made"
+        }
+        ff_prepare "$@" 2>&1; echo "${ff_add[*]}"
+    ); rc=$?
+}
+runs_in=outside
+prepare; is 'Firefox: the profile of nslanes' '0|-P nslanes' "$rc|$out"
+prepare https://x.example; is 'Firefox: … once in user.js' 1 "$(grep -c disable-workspace-management "$p/user.js")"
+prepare -P 'my work'; is 'Firefox: a profile of your own' '0|' "$rc|$out"
+prepare -ProfileManager; is 'Firefox: the profile manager' '0|' "$rc|$out"
+prepare --profile "$t/none"; is 'Firefox: a directory that is not there' '0|' "$rc|$out"
+ln -s 127.0.0.1:+4242 "$p/lock"; prepare; [[ $rc == 0 && ! -L $p/lock ]] || complain "Firefox: a lock left over from a crash: $rc $out"
+runs "$p" nord; prepare; is 'Firefox runs in another tunnel: status' 1 "$rc"; has 'Firefox runs in another tunnel' 'already runs in the tunnel nord' "$out"
+[[ -L $p/lock ]] || complain 'Firefox runs: its lock was removed'
+runs "$p" outside; prepare; has 'Firefox runs outside' 'already runs outside any tunnel' "$out"
+runs "$p" unknown; prepare; has 'Firefox runs somewhere' 'already runs (PID 4242)' "$out"
+runs "$p" warp; prepare; is 'Firefox runs in this tunnel: a new window' '0|-P nslanes' "$rc|$out"
+want_family=4; prepare; is 'Firefox runs with both families, -4 is asked for: status' 1 "$rc"
+has 'Firefox runs with both families' 'with both IPv4 and IPv6. A new window would open in it, with IPv4 only would not apply' "$out"
+runs "$p" warp 4; prepare; is 'Firefox runs with -4 too' 0 "$rc"
+want_family=''; prepare; is 'Firefox runs with -4, both are asked for' 1 "$rc"
+runs "$t/other profile" nord; ln -s "$t/other profile" "$t/link"
+prepare --profile "$t/link"; has 'Firefox: a directory by a link' 'already runs in the tunnel nord' "$out"
+ff_profile=mine; prepare; is 'Firefox: NSLANES_FIREFOX_PROFILE that is not there' '1|nslanes: the Firefox profile "mine" (NSLANES_FIREFOX_PROFILE) does not exist' "$rc|$out"
+[[ ! -e $t/created ]] || complain 'Firefox: a profile was made for another name'
+ff_profile=last; prepare; is 'Firefox: NSLANES_FIREFOX_PROFILE' '0|-P last' "$rc|$out"
+[[ ! -e $t/home/.mozilla/firefox/xyz.last/user.js ]] || complain 'Firefox: user.js in a profile that is not ours'
+ff_profile=nslanes; printf '[Profile0]\nName=x\nPath=x\n' >"$t/home/.mozilla/firefox/profiles.ini"
+broken=1; prepare; is 'Firefox: no profile can be made: status' 1 "$rc"; has 'Firefox: no profile can be made' 'cannot create' "$out"
+broken=0; prepare; is 'Firefox: it says that it made one: status' 1 "$rc"; has 'Firefox: it says that it made one' 'is not there after creating it' "$out"
+broken=''; prepare
+is 'Firefox: the profile is made the first time' "0|nslanes: creating the Firefox profile \"nslanes\"${nl}-P nslanes" "$rc|$out"
+[[ -s $t/home/.mozilla/firefox/made/user.js ]] || complain 'Firefox: the new profile has no user.js'
 
 # --- texts ---
 texts() {    # texts DOTS UTF-8-TEXT WANTED-PLAIN – in this locale

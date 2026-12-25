@@ -66,6 +66,9 @@ Tunnels:
 - OpenVPN: certificates with a readable copy before them (easy-rsa) and a comment after `remote`, `proto` or `verb` were
   refused.
 - Network ports: the list and the tunnel could read `SHARE=` differently.
+- Network ports: a port that NetworkManager had connected without giving it an address counted as left alone, and the tunnel
+  took it. It is refused now, as every port NetworkManager manages.
+- Ctrl+Z while a tunnel started made every other nslanes command for it wait.
 - Other files of yours in `/etc/netns/TUNNEL/` were deleted when the tunnel went down.
 
 Programs in a tunnel:

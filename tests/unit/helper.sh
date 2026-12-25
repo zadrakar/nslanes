@@ -94,6 +94,9 @@ link 'neither yes nor no' "$dev${a4}SHARE=perhaps"                         '!SHA
 link 'an unknown key'   "$dev${a4}VLAN=5"                                  '!unknown key VLAN'
 link 'not a key'        "$dev${a4}hello"                                   '!line 3: not KEY=value'
 
+for w in '' '10 (unmanaged)' 10; do nm_leaves "$w" || complain "nm_leaves: '$w' is managed"; done
+for w in '100 (connected)' '20 (unavailable)' '30 (disconnected)' '110 (deactivating)'; do ! nm_leaves "$w" || complain "nm_leaves: '$w' is not managed"; done
+
 for w in yes:1 TRUE:1 on:1 1:1 no: False: off: 0:; do yes_no "${w%%:*}" || complain "yes_no ${w%%:*} is refused"; is "yes_no $w" "${w#*:}" "$yes"; done
 for w in '' y maybe 2; do ! yes_no "$w" || complain "yes_no takes '$w'"; is "yes_no '$w'" '' "$yes"; done
 
@@ -124,6 +127,8 @@ port_case() {    # port_case TUNNEL MODE BEFORE AFTER – the list
     is "port $1 $2 (before: $3): status" 0 "$rc$out"
     is "port $1 $2 (before: $3)" "$4" "$(nm_list)"
 }
+ports ''; printf '[keyfile]\nunmanaged-devices+=interface-name:tap0' >"$nm_conf"; port lab keep
+is 'port: the last line without a newline' 'interface-name:tap0;interface-name:enp1s0' "$(nm_list)"
 port_case lab keep  ''                                           'interface-name:enp1s0'
 port_case lab keep  "+=mac:$mac2"                                "mac:$mac2;interface-name:enp1s0"
 port_case lab keep  '+=interface-name:enp1s0'                    'interface-name:enp1s0'
@@ -139,6 +144,19 @@ ports ''; port lab keep
 is 'port keep writes SHARE=no' "DEVICE=enp1s0${nl}ADDRESS=10.0.0.2/24${nl}SHARE=no" "$(<"$conf_dir/lab.link")"
 is 'port: the modes of the files' '600 644' "$(stat -c %a "$conf_dir/lab.link" "$nm_conf" | xargs)"
 is 'port keep: what NetworkManager is told' 'nmcli device disconnect enp1s0 nmcli general reload conf' "$(xargs <"$t/calls")"
+eval "real_$(declare -f nm_state)"
+for w in '10 (unmanaged)' '20 (unavailable)' '30 (disconnected)'; do
+    nm_state() { if [[ $(<"$t/calls") == *reload* ]]; then echo 10; else echo "$w"; fi; }
+    ports ''; port lab keep; is "port keep, $w: nothing to disconnect" 'nmcli general reload conf' "$(<"$t/calls")"
+done
+# NetworkManager takes a moment to let go: the command waits for it
+nm_state() {
+    [[ $(<"$t/calls") == *reload* ]] || { echo '100 (connected)'; return; }
+    echo look >>"$t/looks"
+    if (( $(wc -l <"$t/looks") > 3 )); then echo '10 (unmanaged)'; else echo '100 (connected)'; fi
+}
+: >"$t/looks"; ports ''; port lab keep; is 'port keep waits until NetworkManager has let go' 4 "$(wc -l <"$t/looks")"
+eval "$(declare -f real_nm_state | sed '1s/real_//')"
 ports ''; port usb share
 is 'port share: one SHARE= stays, with its comment' "MAC=$mac2${nl}SHARE=yes    # mine${nl}DHCP=yes" "$(<"$conf_dir/usb.link")"
 ports ''; before=$(<"$conf_dir/lab.link"); printf '[keyfile]\n[device]\nx=1\n' >"$nm_conf"; port lab keep

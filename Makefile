@@ -57,7 +57,7 @@ TESTS = $(wildcard tests/vm/*.sh tests/unit/*.sh tests/menu/*.sh tests/completio
 lint_parts = { echo '\#!/bin/bash'; for f in $(1); do echo ". $$f"; done; } | $(SHELLCHECK) -x -a -
 
 # The parts of make check; the longest first, so that it does not run alone at the end
-CHECKS = check-monkey check-watch check-menu check-completions check-ovpn check-helper check-client check-units check-lint check-lint-client \
+CHECKS = check-monkey check-watch check-menu check-completions check-ovpn check-commands check-tunnels check-tools check-helper check-client check-units check-lint check-lint-client \
 	check-lint-helper check-syntax check-options check-man
 
 .PHONY: all version install-files install uninstall check-installed check $(CHECKS) release-check
@@ -173,6 +173,12 @@ check-client:
 	@tests/unit/client.sh
 check-helper:
 	@tests/unit/helper.sh
+check-tunnels:
+	@tests/unit/tunnels.sh
+check-commands:
+	@tests/unit/commands.sh
+check-tools:
+	@tests/unit/tools.sh
 check-menu:
 	@tests/menu/render.sh
 # random keys against the whole menu in tmux; more of them, or a seed again: tests/menu/monkey.sh STEPS SEED…

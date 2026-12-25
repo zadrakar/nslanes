@@ -7,7 +7,7 @@
 # sim.sh --one KEEPALIVE SECONDS "T:event;…"     one run, printed: T in seconds, events: net=0 route4=0 (no network),
 #                   net=0 (no packets), srv[A]=0 (the server is gone), suspend N, clock N; DNS="ADDR …" for the name;
 #                   PEERS="A B" for two peers, each with a server of its own
-# shellcheck disable=SC2034,SC2329    # variables of the watcher, which is read from the helper below; functions for job
+# shellcheck disable=SC2034,SC2317,SC2329    # variables of the watcher, which is read from the helper below; functions for job
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 2
 if [[ ${1:-} != --one ]]; then
