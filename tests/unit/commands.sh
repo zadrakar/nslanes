@@ -95,6 +95,21 @@ left() { compgen -G "$T/home/nslanes-*"; }
 is 'a program: no file with the environment is left' '' "$(left)"
 more=(SECRET=x NSLANES_IP=6 NSLANES_ERRFILE=/x); n home env; more=()
 is "a program: the caller's variables, but not those of nslanes" 'NSLANES_TUNNEL=home|SECRET=x' "$(grep -E '^(SECRET|NSLANES_)' <<<"$out" | sort | paste -sd'|')"
+# ibus on an abstract socket, which cannot be reached from a tunnel: through its portal; a value of the caller's stays
+portal() { n home sh -c 'echo "${IBUS_USE_PORTAL-unset}"'; is "ibus, $1" "0|$2" "$rc|$out"; }
+portal 'none runs' unset
+abstract() {    # abstract NAME – somebody listens on @NAME; sets ibus_pid
+    python3 -c 'import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.bind("\0" + sys.argv[1]); s.listen(); time.sleep(60)' "$1" & ibus_pid=$!
+    disown "$ibus_pid"
+    for (( i = 0; i < 50; i++ )); do grep -qF " @$1" /proc/net/unix && return; sleep 0.1; done
+    complain "no abstract socket $1"
+}
+abstract "$T/home/.cache/ibus/dbus-test"; portal 'an abstract socket' 1
+more=(IBUS_USE_PORTAL=); portal 'an abstract socket, set by the caller' ''; more=()
+more=(XDG_CACHE_HOME="$T/cache"); portal 'an abstract socket of somebody else' unset
+kill "$ibus_pid"; abstract "$T/cache/ibus/dbus-test"; portal 'an abstract socket in XDG_CACHE_HOME' 1; more=()
+kill "$ibus_pid"
 n -4 home sh -c 'echo $NSLANES_IP'; is '-4' "4|only -4" "$out|${calls:0:7}"
 n --ipv6 home sh -c 'echo $NSLANES_IP'; is '--ipv6' "6|only -6" "$out|${calls:0:7}"
 n home sh -c 'echo said >&2; exit 125'; is 'a program that ends with 125 itself' '125|said' "$rc|$err"

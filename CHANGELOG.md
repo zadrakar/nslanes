@@ -87,6 +87,8 @@ Tunnels:
 
 Programs in a tunnel:
 
+- Firefox and other GTK programs took no keys where ibus listens on an abstract socket (Ubuntu 22.04, Mint 21): "Unable to
+  connect to ibus". They use its portal now.
 - Names stopped resolving in a running program when the main network's `resolv.conf` was replaced (another Wi-Fi,
   NetworkManager or systemd-resolved). They work again within about 2 seconds.
 - Without a terminal (`2>file`, a script) a program's standard error came only after it had ended, and not at all when

@@ -291,6 +291,9 @@ starts it. Making one permanent makes the others of the group not permanent.
   switches back to the calling user before running the program. The environment (DISPLAY, D-Bus …) goes
   through a file in `$XDG_RUNTIME_DIR`, read by the program's side only, so it does not show up in `ps` – except, for a
   moment, variables with names a shell cannot hold (`npm_config_//registry…`).
+- **ibus** listens on an abstract Unix socket on some systems (Ubuntu 22.04, Mint 21). Such a socket belongs to a network
+  namespace, so programs in a tunnel cannot reach it and would take no keys. nslanes sets `IBUS_USE_PORTAL=1` for them
+  then (unless you set it): they use ibus through the session bus.
 - **nscd:** a name service cache is asked through a Unix socket, which a network namespace does not separate. Programs
   in a tunnel (and its proxy) get an empty directory over `/run/nscd`, so their lookups use the tunnel's DNS.
 - **Files at run time** live in `/run/nslanes/`: markers of running programs and of the namespaces nslanes

@@ -65,6 +65,12 @@ if [[ -t 2 ]]; then    # it runs, but does it work?
     case $health in stale|offline|connecting|nolease|nocable) echo "nslanes: $tunnel: $(printable "$health_detail")" >&2 ;; esac
 fi
 
+# ibus may listen on an abstract socket (Ubuntu 22.04, Mint 21), which belongs to a network namespace, unlike one with a
+# file: from the tunnel it is out of reach, and GTK programs would drop every key. Its portal is on the session bus.
+ibus_portal=
+[[ -n ${IBUS_USE_PORTAL+set} ]] ||
+    ! grep -qF " @${XDG_CACHE_HOME:-${HOME:-}/.cache}/ibus/dbus-" /proc/net/unix 2>/dev/null || ibus_portal=1
+
 # The environment goes through a file: sudo would clear it, and in the arguments it would show up in ps.
 # The inner step deletes the file right after reading it.
 envfile=$(mktemp "$nsl_tmp/nslanes-env.XXXXXX")
@@ -76,6 +82,7 @@ trap 'exit 129' HUP
 {
     printf 'NSLANES_UMASK=%s\0' "$(umask)"    # the helper runs with 022
     env -0 | grep -azvE '^NSLANES_(IP|ERRFILE)=' || true
+    [[ -z $ibus_portal ]] || printf 'IBUS_USE_PORTAL=1\0'
     printf 'NSLANES_TUNNEL=%s\0' "$tunnel"
     [[ -z $family ]] || printf 'NSLANES_IP=%s\0' "$family"
 } >"$envfile"
