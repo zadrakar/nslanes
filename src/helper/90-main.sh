@@ -54,7 +54,6 @@ case $cmd in
                 systemctl stop "nslanes-reap-$1.service" 2>/dev/null || true
                 proxy_resume "$1"
                 ! proxy_enabled "$1" || systemctl start "$socket" || warn "$1 is up, but its proxy did not start"
-                unlock
                 ;;
             # the proxy pauses too, otherwise its next connection would bring the tunnel straight back up
             stop)
@@ -80,6 +79,7 @@ case $cmd in
             proxy-on)  proxy_on "$1" ;;
             proxy-off) unlock; proxy_off "$1" ;;
         esac
+        unlock
         ;;
     up|down)
         (( $# == 1 )) || die "usage: nslanes-helper $cmd TUNNEL"

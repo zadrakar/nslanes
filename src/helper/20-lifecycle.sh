@@ -8,16 +8,25 @@ prepare_run_dir() {
 # answer: 90 s) and must not hold up the other tunnels. The files are in a root-only directory: anyone who can open one
 # could hold the lock. Whoever has it is done after the longest start (90 s); a caller that waits longer gives up.
 # Ctrl+Z is ignored meanwhile, also by the commands it runs: a stopped helper would hold the lock until somebody
-# continues it.
-lock_fd='' shared_fd=''
+# continues it. And nothing is written to the caller, who may not read it (a full pipe, Ctrl+S in the terminal): standard
+# error goes to a file without a name, and unlock passes on what is in there, however this process ends.
+lock_fd='' shared_fd='' said_fd='' err_fd=''    # err_fd: the caller's standard error meanwhile
 try_lock() {
-    local key
+    local key said=$runs_dir/.said.$BASHPID
     key=$(group_of "$1")
     prepare_run_dir
     trap '' TSTP
     exec {lock_fd}>"$runs_dir/.lock.${key:-$1}"
-    flock -n "$lock_fd" || flock -w 1.5 "$lock_fd" || lock_wait "$1" || { unlock; return 1; }
+    flock -n "$lock_fd" || flock -w 1.5 "$lock_fd" || lock_wait "$1" ||
+        { exec {lock_fd}>&-; lock_fd=''; trap - TSTP; return 1; }
+    at_exit
+    exec {err_fd}>&2 2>"$said"
+    exec {said_fd}<"$said"
+    rm -f "$said"
 }
+# at_exit [COMMAND] – what to do when this process ends, instead of trap … EXIT: the locks are let go of afterwards
+exit_command=:
+at_exit() { exit_command=${1:-:}; trap '"$exit_command" || true; unlock' EXIT; }
 lock_wait() {
     [[ ! -t 2 ]] || warn "another nslanes command is busy with $1 or its group, waiting …"
     flock -w 120 "$lock_fd"
@@ -42,12 +51,25 @@ lock_stopping() {
     lock "$1"
 }
 lock() { try_lock "$1" || die "another nslanes command is still busy with $1 – try again later"; }
-unlock() { exec {lock_fd}>&-; trap - TSTP; }
+# unlock – both locks; without one it does nothing. Whether the caller can be told anything changes nothing else.
+unlock() {
+    [[ -n $lock_fd ]] || return 0
+    shared_unlock
+    exec {lock_fd}>&-
+    lock_fd=''
+    trap - TSTP
+    [[ -n $err_fd ]] || return 0
+    exec 2>&"$err_fd" {err_fd}>&-
+    err_fd=''
+    [[ ! -s /dev/fd/$said_fd ]] || cat <&"$said_fd" >&2 || true
+    exec {said_fd}<&-
+    said_fd=''
+}
 # shared_lock, shared_unlock – for what all tunnels share (the ports of the proxies, NetworkManager's list): only for a
 # moment, and always after the tunnel's own lock, never the other way round
 shared_lock()   { prepare_run_dir; exec {shared_fd}>"$runs_dir/.lock"
                   flock -w 120 "$shared_fd" || die "another nslanes command is still busy – try again later"; }
-shared_unlock() { exec {shared_fd}>&-; }
+shared_unlock() { [[ -z $shared_fd ]] || { exec {shared_fd}>&-; shared_fd=''; }; }
 
 # Processes in the tunnel – not the tunnel's own (dhcpcd of a network port runs in it for the tunnel's life and
 # would keep an on-demand tunnel up for ever)
@@ -118,15 +140,17 @@ start_reaper() {
 }
 # watch_at_exit TUNNEL – however this process ends from here on, an on-demand tunnel has a watcher. Signals are ignored
 # meanwhile, also by the commands it runs: Ctrl+C held down would end them.
-watch_at_exit() { watched=$1; trap 'trap "" INT TERM HUP; start_reaper "$watched"' EXIT; }
+watch_at_exit() { watched=$1; at_exit watch_now; }
+watch_now() { trap '' INT TERM HUP; start_reaper "$watched"; }
 
 # bring_up TUNNEL [permanent|proxy] – with the lock held; on failure the reason is in $err and the status is 1.
 # A running tunnel of the same exclusive group (also one that is just starting) goes down first unless something runs
 # in it; with "permanent" the others of the group also stop being permanent (they would all start at boot). For the
 # proxy only an on-demand one goes down: a mere connection must not end what somebody has started by hand.
 # Interrupted while an on-demand tunnel starts (Ctrl+C), it takes the start back: systemd would go on with it, and
-# nothing would watch the tunnel then. Uses the EXIT trap: callers set theirs afterwards.
+# nothing would watch the tunnel then. Uses at_exit: callers set theirs afterwards.
 err='' starting=''
+take_back() { trap '' INT TERM HUP; systemctl stop --no-block "nslanes@$starting.service"; }
 bring_up() {
     local name=$1 how=${2:-} group other rc=0 notice='' only
     err=
@@ -153,9 +177,9 @@ bring_up() {
     if ! systemctl -q is-active "nslanes@$name.service"; then
         if ! is_permanent "$name"; then
             starting=$name
-            trap 'trap "" INT TERM HUP; systemctl stop --no-block "nslanes@$starting.service"' EXIT
+            at_exit take_back
         fi
-        if [[ -t 2 ]]; then    # somebody waits: say for what
+        if [[ -t ${err_fd:-2} ]]; then    # somebody waits: say for what (and what has been said until now)
             ( trap - EXIT; unlock; sleep 1.5; warn "starting $name …" ) &
             notice=$!
         fi
@@ -168,7 +192,7 @@ bring_up() {
             # proxy (PartOf), which may be what calls this and has to go on, closing connections
             [[ $(systemctl show -P ActiveState "nslanes@$name.service") == @(inactive|failed|deactivating) ]] ||
                 systemctl stop "nslanes@$name.service" 2>/dev/null || true
-            trap - EXIT
+            at_exit
             err="$name did not start: $(reason_read "$name")"
             return 1
         fi

@@ -31,7 +31,7 @@ run_cmd() {
     marker=$runs_dir/$name.$$
     : >"$marker"
     run_name=$name
-    trap run_cleanup EXIT
+    at_exit run_cleanup
     unlock
     start_reaper "$name"    # already now: this process may be killed
 

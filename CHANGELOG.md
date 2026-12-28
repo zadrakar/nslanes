@@ -68,7 +68,9 @@ Tunnels:
 - Network ports: the list and the tunnel could read `SHARE=` differently.
 - Network ports: a port that NetworkManager had connected without giving it an address counted as left alone, and the tunnel
   took it. It is refused now, as every port NetworkManager manages.
-- Ctrl+Z while a tunnel started made every other nslanes command for it wait.
+- Ctrl+Z while a tunnel started made every other nslanes command for it wait. So did a command whose messages
+  could not be written (Ctrl+S in the terminal, a full pipe); one that found no free port for a proxy could hold up
+  switching a proxy on for every other tunnel too.
 - Other files of yours in `/etc/netns/TUNNEL/` were deleted when the tunnel went down.
 
 Programs in a tunnel:

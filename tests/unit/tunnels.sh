@@ -645,5 +645,55 @@ ignored() { local m; while read -r _ m; do (( 16#$m >> 19 & 1 )) && echo ignored
 is 'Ctrl+Z with and without the lock' 'ignored not' "$(here 'lock warp; grep SigIgn /proc/self/status; unlock; grep SigIgn /proc/self/status' | ignored | xargs)"
 running; helper run warp grep SigIgn /proc/self/status; is 'Ctrl+Z works for the program' not "$(ignored <<<"$out")"
 
+# --- a caller that does not read what the helper says (a full pipe, Ctrl+S): nobody else waits for the lock meanwhile ---
+mkfifo "$t/pipe"; exec {pipe}<>"$t/pipe"; timeout 0.3 head -c 1M /dev/zero >&"$pipe"
+unread() {    # unread NAME SUBCOMMAND… – the helper has something to say and cannot; are its locks free?
+    local i pid f held='' stuck=''
+    "$t/bin/nslanes-helper" "${@:2}" >/dev/null 2>"$t/pipe" {pipe}>&- & pid=$!
+    for (( i = 0; i < 100; i++ )); do
+        for f in "$pid" $(pgrep -P "$pid"); do [[ $(cat "/proc/$f/wchan" 2>/dev/null) != *pipe_write* ]] || stuck=1; done
+        [[ -z $stuck ]] || break
+        /usr/bin/sleep 0.05
+    done
+    [[ -n $stuck ]] || complain "not read, $1: it had nothing to say"
+    # a second for a systemctl it was interrupted in
+    for f in "$run"/runs/.lock*; do /usr/bin/flock -w 1 "$f" true || held+=" ${f##*/}"; done
+    is "not read, $1: locks held" '' "$held"
+    { pkill -KILL -P "$pid"; kill -KILL "$pid"; wait "$pid"; } 2>/dev/null    # TERM may be ignored
+}
+in_tunnel() { fresh; wg_conf; echo active >"$t/units/$u"; mkdir -p "$t/dev/warp" "$run"; echo "$$" >"$t/pids"; }
+in_tunnel; helper stop warp; is 'stop: programs still run' '0|nslanes: programs that still run in warp (of another user?) have no network now' "$rc|$out"
+in_tunnel; unread 'stop, programs still run' stop warp
+fresh; wg_conf; echo 'exit 1' >"$t/start"; unread 'a start that fails' start warp
+fresh; wg_conf; for n in grp-a grp-b; do cp "$conf/warp.conf" "$conf/$n.conf"; done
+echo 'EXCLUSIVE=grp' >"$t/etc/nslanes/nslanes.conf"; echo active >"$t/units/nslanes@grp-a.service"
+helper start grp-b; is 'the other one of the group: said once' '0|nslanes: grp-a went down: only one grp-* tunnel can run at a time' "$rc|$out"
+echo active >"$t/units/nslanes@grp-a.service"; rm "$t/units/nslanes@grp-b.service"; unread 'the other one of the group goes down' start grp-b
+for f in '' "$t/enabled/nslanes@grp-b.service"; do    # on demand and permanent
+    echo active >"$t/units/nslanes@grp-a.service"; rm -f "$t/units/nslanes@grp-b.service"; [[ -z $f ]] || : >"$f"
+    echo 'kill -TERM "$PPID"; /usr/bin/sleep 0.1; exit 1' >"$t/start"; helper start grp-b; rm "$t/start"
+    is "interrupted${f:+, permanent}: what was done is said" '143|nslanes: grp-a went down: only one grp-* tunnel can run at a time' "$rc|$out"
+done
+fresh; wg_conf; echo 'PROXY_PORT_BASE=65417' >"$t/etc/nslanes/nslanes.conf"
+for (( i = 65417; i < 65536; i++ )); do mkdir -p "$(dirname "$(dropin "p$i")")"; echo "ListenStream=127.0.0.1:$i" >"$(dropin "p$i")"; done
+unread 'no free port for the proxy' proxy-on warp
+real_ctl=$(<"$t/bin/systemctl"); sed -i '2a [[ $1 != stop ]] || echo "Warning: the unit file changed on disk" >\&2' "$t/bin/systemctl"
+fresh; wg_conf; echo active >"$t/units/$u"; helper stop warp; is 'what systemctl says is passed on' '0|Warning: the unit file changed on disk' "$rc|$out"
+echo active >"$t/units/$u"; unread 'systemctl has something to say' stop warp
+# also what it says while a start is taken back, and the errors of any other program
+fresh; wg_conf; echo 'kill -TERM "$PPID"; /usr/bin/sleep 0.1; exit 1' >"$t/start"; unread 'interrupted, systemctl has something to say' start warp
+printf '%s\n' "$real_ctl" >"$t/bin/systemctl"
+fresh; wg_conf; rmdir "$t/etc/systemd/system"; : >"$t/etc/systemd/system"
+helper proxy-on warp; is 'a file that cannot be written: status' 1 "$rc"; has 'a file that cannot be written' 'mkdir: ' "$out"
+unread 'a file that cannot be written' proxy-on warp; rm "$t/etc/systemd/system"; exec {pipe}>&-
+# a stop that is interrupted has said what it did
+in_tunnel; real_ctl=$(<"$t/bin/systemctl"); sed -i '2a [[ "$1 $2" != "stop $u" ]] || { kill -TERM "$PPID"; /usr/bin/sleep 0.1; }' "$t/bin/systemctl"; sed -i "2a u=$u" "$t/bin/systemctl"
+helper stop warp; is 'stop, interrupted' '143|nslanes: programs that still run in warp (of another user?) have no network now' "$rc|$out"
+printf '%s\n' "$real_ctl" >"$t/bin/systemctl"
+# standard error that cannot be written: the program runs all the same
+group() { fresh; wg_conf; for n in grp-a grp-b; do cp "$conf/warp.conf" "$conf/$n.conf"; done; echo 'EXCLUSIVE=grp' >"$t/etc/nslanes/nslanes.conf"; echo active >"$t/units/nslanes@grp-a.service"; mkdir -p "$t/dev/grp-b" "$t/etc/netns/grp-b" "$run"; }
+group; is 'standard error is full' '0 ran' "$(env "${vars[@]}" "$t/bin/nslanes-helper" run grp-b sh -c 'echo ran >"$0"' "$t/ran" 2>/dev/full; echo "$? $(cat "$t/ran")")"
+is 'nothing is left of the messages' '' "$(ls -A "$run/runs" | grep -v '^\.lock\|^\.used')"
+
 (( bad )) || echo "tunnels ok"
 exit "$bad"

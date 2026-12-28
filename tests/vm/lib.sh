@@ -3,14 +3,15 @@
 # every distribution under test, and what SELinux or AppArmor denied.
 export SYSTEMD_PAGER="" PAGER=cat DEBIAN_FRONTEND=noninteractive
 r() { echo "--- $*"; "$@"; echo "[rc=$?]"; }
-# T COMMAND – as the test user in a login of its own over ssh: with the context SELinux gives a user (su from a
-# service would keep the service's, or be refused)
-T() {
-    echo "--- tester: $1"
+# as USER COMMAND – in a login of its own over ssh: with the context SELinux gives a user (su from a service would
+# keep the service's, or be refused)
+as() {
     ssh -q -i /root/.ssh/nslanes-vmtest -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -o LogLevel=ERROR tester@127.0.0.1 "bash -lc $(printf '%q' "$1")"
-    echo "[rc=$?]"
+        -o LogLevel=ERROR "$1@127.0.0.1" "bash -lc $(printf '%q' "$2")"
 }
+# T COMMAND – as the test user; O COMMAND – as "other", a second user (add_user other)
+T() { echo "--- tester: $1"; as tester "$1"; echo "[rc=$?]"; }
+O() { echo "--- other: $1"; as other "$1"; echo "[rc=$?]"; }
 
 # --- verdicts: PASS, FAIL or WARN after the output, counted for end_test ---
 passed=0 warned=0 failed_checks=()
@@ -30,7 +31,7 @@ judge() {
     if [[ $3 == '!'* ]]; then hit=$(( 1 - hit )); fi
     if (( hit )); then verdict PASS "$2"; else verdict "$1" "$2" "expected $3"; fi
 }
-# expect NAME PATTERN -- COMMAND… – like r, then the verdict; expect_T NAME PATTERN COMMAND – like T.
+# expect NAME PATTERN -- COMMAND… – like r, then the verdict; expect_T, expect_O NAME PATTERN COMMAND – like T, O.
 # soft_…: only a warning, for what depends on the internet.
 _expect() {
     local bad=$1 name=$2 pattern=$3 out; shift 3
@@ -42,6 +43,7 @@ _expect() {
 expect()        { local n=$1 p=$2; shift 3; _expect FAIL "$n" "$p" -- r "$@"; }
 soft_expect()   { local n=$1 p=$2; shift 3; _expect WARN "$n" "$p" -- r "$@"; }
 expect_T()      { _expect FAIL "$1" "$2" -- T "$3"; }
+expect_O()      { _expect FAIL "$1" "$2" -- O "$3"; }
 soft_expect_T() { _expect WARN "$1" "$2" -- T "$3"; }
 # expect_family NAME PATTERN COMMAND – with -4/-6: PATTERN where the self-test passed, otherwise the refusal
 families=
@@ -76,31 +78,28 @@ failed_units() {
     if (( ${#bad[@]} )); then verdict FAIL "failed units" "not expected: ${bad[*]}"; else verdict PASS "failed units"; fi
 }
 
-# add_tester – the test user, who logs in with a key over ssh
+# add_user NAME – who logs in with the test's key over ssh; add_tester – the test user, and the key
+add_user() {
+    useradd -m -s /bin/bash "$1"
+    install -d -m 700 -o "$1" -g "$1" "/home/$1/.ssh"
+    install -m 600 -o "$1" -g "$1" /root/.ssh/nslanes-vmtest.pub "/home/$1/.ssh/authorized_keys"
+    ! command -v restorecon >/dev/null || restorecon -R "/home/$1/.ssh"
+}
 add_tester() {
-    useradd -m -s /bin/bash tester
     systemctl start sshd 2>/dev/null || systemctl start ssh
     mkdir -p /root/.ssh && ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/nslanes-vmtest
-    install -d -m 700 -o tester -g tester /home/tester/.ssh
-    install -m 600 -o tester -g tester /root/.ssh/nslanes-vmtest.pub /home/tester/.ssh/authorized_keys
-    ! command -v restorecon >/dev/null || restorecon -R /home/tester/.ssh
+    add_user tester
 }
 
 # add_admin – "boss", an administrator (sudo without a password: there is no terminal) outside the group nslanes;
 # B COMMAND – as boss over ssh, in ~/dl when it is there; adm COMMAND… – as root through boss' sudo: in the context
 # SELinux gives an administrator, not in the test service's
 add_admin() {
-    useradd -m -s /bin/bash boss
+    add_user boss
     echo 'boss ALL=(ALL:ALL) NOPASSWD: ALL' >/etc/sudoers.d/60-boss
     chmod 440 /etc/sudoers.d/60-boss
-    install -d -m 700 -o boss -g boss /home/boss/.ssh
-    install -m 600 -o boss -g boss /root/.ssh/nslanes-vmtest.pub /home/boss/.ssh/authorized_keys
-    ! command -v restorecon >/dev/null || restorecon -R /home/boss/.ssh
 }
-as_boss() {
-    ssh -q -i /root/.ssh/nslanes-vmtest -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -o LogLevel=ERROR boss@127.0.0.1 "bash -lc $(printf '%q' "$1")"
-}
+as_boss() { as boss "$1"; }
 B() { echo "--- boss: $1"; as_boss "[ ! -d ~/dl ] || cd ~/dl; $1"; echo "[rc=$?]"; }
 expect_B() { _expect FAIL "$1" "$2" -- B "$3"; }
 adm() { as_boss "sudo env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin $(printf '%q ' "$@")"; }

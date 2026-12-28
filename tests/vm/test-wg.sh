@@ -143,6 +143,45 @@ expect 'one start only' '^1.\[rc' -- sh -c 'journalctl -b --no-pager -o cat -u n
 expect 'the reason in the journal' 'wg refuses it.*closing connections' -- journalctl -b --no-pager -o cat -u nslanes-proxy@badkey.service
 expect_T 'its state' ':[0-9]+ no tunnel' 'nslanes --status'
 expect_T 'its proxy off' 'is off.*rc=0' 'nslanes --proxy badkey off'
+echo '##### another member of the group: only the subcommands of the sudoers rule, only tunnels that exist, nothing of the state'
+add_user other; usermod -aG nslanes other
+helper=/usr/local/libexec/nslanes-helper
+for c in 'down test' 'ovpn-up test' 'link-hook test' 'proxy test' 'reap test' 'reap-start test' 'port test share'; do
+    expect_O "not for the group: $c" 'password is required.*rc=1' "sudo -n $helper $c"
+done
+for n in ../../etc/x etc/passwd 'test;id' -4 ''; do
+    expect_O "no tunnel: '$n'" 'unknown tunnel.*rc=125' "sudo -n $helper start $(printf '%q' "$n")"
+    expect_O "no tunnel to run in: '$n'" '(unknown tunnel|usage: nslanes-helper run).*rc=125' "sudo -n $helper run $(printf '%q' "$n") true"
+done
+for d in /run/nslanes /run/nslanes/{runs,held,paused,owned,ovpn,tmp,health} /etc/nslanes /etc/nslanes/tunnels; do
+    expect "$d is there" 'rc=0' -- test -d "$d"
+    expect_O "$d is not writable" 'Permission denied.*rc=1' "touch $d/other"
+done
+# the tunnel's real key: found where it is, so that "not found" elsewhere means something
+expect 'the key is in the configuration' '^1.\[rc=0' -- grep -cFf /root/c.key /etc/nslanes/tunnels/test.conf
+expect_O 'which others cannot read' 'Permission denied' 'cat /etc/nslanes/tunnels/test.conf'
+expect 'the state of the tunnel is there' 'state=' -- cat /run/nslanes/health/test
+expect 'the key is not in it' '\[rc=1' -- grep -rFf /root/c.key /run/nslanes
+expect 'nor in the journal' '^0.\[rc' -- sh -c 'journalctl -b --no-pager -o cat | grep -cFf /root/c.key'
+echo '##### … stops a tunnel somebody uses: its programs have no network, not the main one'
+# the server is in the main network too: a program that fell back to it would reach it
+get='curl -s -m 3 -o /dev/null -w "%{http_code} " http://10.99.0.1:8000/'
+T "setsid nslanes test sh -c '$get; sleep 6; $get; echo ended' >/tmp/other-stops.log 2>&1 </dev/null & sleep 3"
+expect_O 'stop' 'programs that still run in test.*rc=0' "sudo -n $helper stop test"
+sleep 5
+expect 'before 200, after nothing' '^200 000 ended' -- cat /tmp/other-stops.log
+echo '##### … and does not read what the helper says: nobody waits for that'
+T "sudo -n $helper start test; setsid nslanes test sleep 60 >/dev/null 2>&1 </dev/null & sleep 2"
+O "mkfifo /tmp/full; exec 7<>/tmp/full; timeout 1 head -c 1M /dev/zero >&7; sudo -n $helper stop test 2>/tmp/full 7>&- & sleep 25" >/tmp/other-full.log 2>&1 &
+full_pid=$!
+sleep 5
+# shellcheck disable=SC2016    # expanded by sh
+expect 'the helper cannot say it' 'pipe_write' -- sh -c 'for p in $(pgrep -f "^/bin/bash -p /usr/local/libexec/nslanes-helper stop test"); do for c in $p $(pgrep -P "$p"); do cat "/proc/$c/wchan"; echo; done; done'
+expect_T 'the tunnel can be used meanwhile' '\[rc=0' 'timeout 15 nslanes test true'
+wait "$full_pid"; r cat /tmp/other-full.log
+expect 'the helper has ended with its caller' 'rc=1' -- pgrep -f '^/bin/bash -p /usr/local/libexec/nslanes-helper stop test'
+pkill -u tester -x sleep
+expect_T 'start again' '\[rc=0' "sudo -n $helper start test"
 echo '##### umask'
 expect_T 'umask kept' '0077' 'umask 077; nslanes test sh -c umask'
 echo '##### foreign namespace and interface of the same name'
