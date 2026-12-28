@@ -689,19 +689,22 @@ is 'Ctrl+Z with and without the lock' 'ignored not' "$(here 'lock warp; grep Sig
 running; helper run warp grep SigIgn /proc/self/status; is 'Ctrl+Z works for the program' not "$(ignored <<<"$out")"
 
 # --- a caller that does not read what the helper says (a full pipe, Ctrl+S): nobody else waits for the lock meanwhile ---
-mkfifo "$t/pipe"; exec {pipe}<>"$t/pipe"; timeout 0.3 head -c 1M /dev/zero >&"$pipe"
+mkfifo "$t/pipe"; exec {pipe}<>"$t/pipe"
 unread() {    # unread NAME SUBCOMMAND… – the helper has something to say and cannot; are its locks free?
-    local i pid f held='' stuck=''
+    local i=0 n pid f held='' was='' now
+    timeout 0.1 head -c 1M /dev/zero >&"$pipe"
     "$t/bin/nslanes-helper" "${@:2}" >/dev/null 2>"$t/pipe" {pipe}>&- & pid=$!
-    for (( i = 0; i < 100; i++ )); do
-        for f in "$pid" $(pgrep -P "$pid"); do [[ $(cat "/proc/$f/wchan" 2>/dev/null) != *pipe_write* ]] || stuck=1; done
-        [[ -z $stuck ]] || break
-        /usr/bin/sleep 0.05
+    # it waits: the same processes for half a second, all asleep (not every kernel says in wchan for what)
+    for (( n = 0; i < 10 && n < 200; n++ )); do
+        now=$(for f in "$pid" $(pgrep -P "$pid"); do sed 's/^\([0-9]*\) .*) \(.\) .*/\1\2/' "/proc/$f/stat"; done 2>/dev/null | xargs)
+        if [[ -n $now && $now == "$was" && $now != *[!0-9S\ ]* ]]; then i=$(( i + 1 )); else i=0; fi
+        was=$now; /usr/bin/sleep 0.05
     done
-    [[ -n $stuck ]] || complain "not read, $1: it had nothing to say"
+    (( i == 10 )) || complain "not read, $1: it did not wait"
     # a second for a systemctl it was interrupted in
     for f in "$run"/runs/.lock*; do /usr/bin/flock -w 1 "$f" true || held+=" ${f##*/}"; done
     is "not read, $1: locks held" '' "$held"
+    [[ -n $(timeout 0.3 cat <&"$pipe" | tr -d '\0') ]] || complain "not read, $1: it had nothing to say"
     { pkill -KILL -P "$pid"; kill -KILL "$pid"; wait "$pid"; } 2>/dev/null    # TERM may be ignored
 }
 in_tunnel() { fresh; wg_conf; echo active >"$t/units/$u"; mkdir -p "$t/dev/warp" "$run"; echo "$$" >"$t/pids"; }
