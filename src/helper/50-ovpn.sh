@@ -134,6 +134,13 @@ ovpn_sanitise() {
 # notify systemd itself: it would name itself the main process, and when it then ended on its own, the unit
 # would stay "active (exited)" without a tunnel. Its up script reports ready instead; when OpenVPN ends, this
 # process ends with an error, so the unit fails and ExecStopPost cleans up.
+#
+# It must not ask anybody for anything: with systemd it would run systemd-ask-password as root, on every terminal, also with
+# a text of the server's (a challenge after an auth-token, in spite of --auth-retry none), and wait for ever. So that
+# program is not there for it, in a mount namespace of its own; what is mounted outside (namespaces) still appears.
+# shellcheck disable=SC2016    # expanded by sh
+no_prompt_sh='ask=$(command -v systemd-ask-password) && { mount --bind /dev/null "$ask" || exit 1; }
+    exec openvpn "$@"'
 ovpn_run() {
     local name=$1 rc args help line reason='' last='' part='' what touched
     uptime_now; touched=$up_now
@@ -143,30 +150,33 @@ ovpn_run() {
     echo "# nslanes: DNS from the OpenVPN server of $name (written when it connects)" >"/etc/netns/$name/resolv.conf"
     # the filters first, so that one in the configuration cannot win: a server could raise the verbosity until OpenVPN
     # logs keys. They compare what the server wrote, and OpenVPN then removes quotes and backslashes ("verb" 9, \ verb 9):
-    # an option that starts with one is ignored too. Further on in a word it accepts neither.
+    # an option that starts with one is ignored too. Further on in a word it accepts neither. And bind-dev: the server
+    # could choose the device of the main network the encrypted connection takes, past another VPN there.
     # shellcheck disable=SC1003    # one backslash
-    args=(--pull-filter ignore verb --pull-filter ignore mute
+    args=(--pull-filter ignore verb --pull-filter ignore mute --pull-filter ignore bind-dev
           --pull-filter ignore '"' --pull-filter ignore "'" --pull-filter ignore '\'
           --config "$ovpn_dir/$name.conf" --dev "ov-$name" --dev-type tun --persist-tun
           --ifconfig-noexec --route-noexec --script-security 2 --up "$HELPER ovpn-up $name" --up-restart
           --setenv NSLANES_NOTIFY_SOCKET "${NOTIFY_SOCKET:-}" --suppress-timestamps
-          --nobind --auth-retry none --mute 0)
+          --nobind --auth-retry none --mute 50)
     # --nobind: never listen in the main network. --auth-retry none: a refused password ends OpenVPN (and fails
     # the unit) instead of asking for one or retrying for ever; "nointeract" would also slow every reconnect to 10 s.
-    # --mute 0: a low "mute" in the configuration would hide the lines about reconnecting that are read below.
+    # --mute 50: a low "mute" in the configuration would hide the lines about reconnecting that are read below; with
+    # none, everybody who sends packets to OpenVPN's port gets a line for each, and the loop below holds OpenVPN up.
     help=$(openvpn --help 2>&1) || true
     # data channel offload (OpenVPN ≥ 2.6) creates a device of its own kind: not tested in another namespace
     [[ $help != *--disable-dco* ]] || args+=(--disable-dco)
     # OpenVPN ≥ 2.7 would run its own DNS script, which changes the main network's DNS
     [[ $help != *--dns-updown* ]] || args+=(--dns-updown disable)
-    # openvpn is a direct child of this process (its up script checks that; env execs it). Its output goes on
+    # openvpn is a direct child of this process (its up script checks that; env, unshare and sh exec it). Its output goes on
     # to the journal unchanged, and the reason of a failure is kept for nslanes' own message; with lastpipe the
     # loop runs in this shell.
     shopt -s lastpipe
     set +e
     health_write "$name" connecting "waiting for the server"
     ready_early "$name"
-    env -u NOTIFY_SOCKET openvpn "${args[@]}" </dev/null 2>&1 | while :; do
+    # shellcheck disable=SC2016    # expanded by sh
+    env -u NOTIFY_SOCKET unshare --mount --propagation slave sh -c "$no_prompt_sh" openvpn "${args[@]}" </dev/null 2>&1 | while :; do
         # a connected OpenVPN is silent for hours: the timeout keeps the health file fresh
         uptime_now
         (( up_now - touched < 20 )) || { ovpn_health "$name" look; touched=$up_now; }
@@ -191,11 +201,14 @@ ovpn_run() {
         case $line in
             *AUTH_FAILED*|*auth-failure*)   reason="the server refused the user name or password ($conf_dir/$name.auth)" ;;
             *'Options error:'*)             reason="openvpn: ${line#*Options error: }" ;;
+            'ERROR: could not read '*|'ERROR: Failed retrieving username or password'*)
+                [[ -n $reason ]] || reason="openvpn wants to ask for a password (a key with a passphrase?), but nobody can answer in a tunnel" ;;
             *'Exiting due to fatal error'*) [[ -n $reason ]] || reason="openvpn: ${last:-fatal error}" ;;
             # connected: what went wrong on the way is past (OpenVPN ≥ 2.7 reports a pushed option it refuses
             # as an "Options error" too, and goes on)
-            # (the up script has written the health; again here in case a line about the reconnect came late)
-            *'Initialization Sequence Completed'*)
+            # (the up script has written the health; again here in case a line about the reconnect came late).
+            # At the beginning of the line: further on it may be a text of the server.
+            'Initialization Sequence Completed'*)
                 reason=''
                 health_get "$name"
                 [[ $health_state == ok ]] || health_write "$name" ok "connected since $(printf '%(%H:%M)T')"

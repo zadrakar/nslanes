@@ -10,9 +10,12 @@ nscd_prepare() {
     ! command -v restorecon >/dev/null || restorecon "$nscd_dir" 2>/dev/null || true
 }
 # sh -c "$hide_sh" TUNNEL RESOLV "$keep_sh" COMMAND… – in the mount namespace ip netns exec made: hide the socket, put the
-# file RESOLV (when not empty) over /etc/resolv.conf, leave the keeper behind and become COMMAND
+# file RESOLV (when not empty) over /etc/resolv.conf, leave the keeper behind and become COMMAND. Not without the tunnel's
+# nsswitch.conf in place (another member stops and starts the tunnel just now): names would be asked outside.
 # shellcheck disable=SC2016    # expanded by sh
-hide_sh='mount -t tmpfs -o mode=0755,size=4k,ro,nosuid,nodev,noexec nslanes /run/nscd &&
+hide_sh='[ ! -e /etc/nsswitch.conf ] || [ "/etc/netns/$0/nsswitch.conf" -ef /etc/nsswitch.conf ] ||
+    { echo "nslanes: $0 is not ready (nsswitch.conf) – try again, or stop and start it" >&2; [ -z "$1" ] || rm -f "$1"; exit 125; }
+    mount -t tmpfs -o mode=0755,size=4k,ro,nosuid,nodev,noexec nslanes /run/nscd &&
     { [ -z "$1" ] || mount --bind "$1" /etc/resolv.conf; } ||
     { echo "nslanes: cannot prepare the files of the tunnel (mount failed)" >&2; [ -z "$1" ] || rm -f "$1"; exit 125; }
     (setsid nsenter --net=/proc/1/ns/net sh -c "$2" "$0" "$$" "$1" </dev/null >/dev/null 2>&1 &)

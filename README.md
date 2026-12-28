@@ -242,6 +242,9 @@ EXCLUSIVE="proton"      # tunnels proton-* run one at a time (free Proton allows
 PROXY_PORT_BASE=1081    # the first port tried for a new proxy
 ```
 
+On a machine with several users a `PROXY_PORT_BASE` below 1024 (800, say) is the better choice: other users cannot take
+those ports first. It counts for proxies switched on for the first time.
+
 With `EXCLUSIVE`, starting `proton-pl` takes a running `proton-nl` down and says so – or is refused while programs or
 the proxy use it. This also holds for a `proton-nl` that is permanent or was started by hand; only a mere proxy
 connection leaves those alone. A permanent one taken down this way comes back at the next boot, or when something
@@ -271,8 +274,7 @@ starts it. Making one permanent makes the others of the group not permanent.
   other way out. Data channel offload is off (`--disable-dco`). OpenVPN reconnects by itself when the network
   drops; when it ends (a refused password, a fatal error, killed), the unit fails, the namespace is removed
   and the tunnel shows as *failed* – it is not restarted automatically, not even a permanent one; starting it
-  tries again. A server that does not answer at all fails the start after systemd's start timeout (90 s by
-  default); a permanent tunnel goes on trying instead.
+  tries again. A server that does not answer at all fails the start after 90 s; a permanent tunnel goes on trying instead.
 - **Network ports** (`NAME.link`): the helper moves the port itself into the namespace and sets its static
   addresses, or runs `dhcpcd` there for the life of the tunnel (a child of the helper, with its own
   `/run/dhcpcd` and the helper as its script, which writes the DNS servers and reports ready at the first
@@ -287,7 +289,8 @@ starts it. Making one permanent makes the others of the group not permanent.
 - **Root work:** only root may enter a namespace. `nslanes` calls `nslanes-helper` through sudo (members of the
   group `nslanes`, `/etc/sudoers.d/50-nslanes`, only the user subcommands); the helper enters the namespace and
   switches back to the calling user before running the program. The environment (DISPLAY, D-Bus …) goes
-  through a file in `$XDG_RUNTIME_DIR`, read by the program's side only, so it does not show up in `ps`.
+  through a file in `$XDG_RUNTIME_DIR`, read by the program's side only, so it does not show up in `ps` – except, for a
+  moment, variables with names a shell cannot hold (`npm_config_//registry…`).
 - **nscd:** a name service cache is asked through a Unix socket, which a network namespace does not separate. Programs
   in a tunnel (and its proxy) get an empty directory over `/run/nscd`, so their lookups use the tunnel's DNS.
 - **Files at run time** live in `/run/nslanes/`: markers of running programs and of the namespaces nslanes
@@ -341,7 +344,10 @@ line from what is allowed: the directives a client needs to connect (`client`, `
 - Every line of the copy is short and free of control characters, and inside a key block only PEM, base64
   and hex lines are kept: OpenVPN reads a block in pieces of 255 bytes, so the end of a long line there would
   otherwise count as a directive of its own.
-- What the server pushes cannot raise `verb` either (`--pull-filter`): OpenVPN would log the session's keys.
+- What the server pushes cannot raise `verb` either (`--pull-filter`): OpenVPN would log the session's keys. Nor can it
+  choose the network device the encrypted connection takes (`bind-dev`).
+- OpenVPN cannot ask for anything: a server's question (a one-time code) or a key with a passphrase ends the tunnel, with
+  the reason in the menu. Take the passphrase off the key (`openssl pkey`); the file is readable by root only.
 - The helper adds what it needs itself: its own device, `--script-security 2` for its own up script only,
   `--ifconfig-noexec`, `--route-noexec`, `--nobind` (OpenVPN never listens in the main network),
   `--auth-retry none` (a refused password ends the tunnel instead of asking or retrying), and
@@ -411,8 +417,8 @@ DHCP=yes                     # address, gateway and DNS from the network's DHCP 
   nslanes' own script: dhcpcd sets the address and routes, the DNS servers go only into the tunnel's
   `resolv.conf`; dhcpcd's usual hooks, which would change the main network's DNS or the hostname, do not run.
   It sends no host name and no vendor class (which would tell its version and the kernel's). DHCP gives IPv4;
-  IPv6 addresses come from router advertisements. Without a lease within 30 s the start fails; a permanent tunnel
-  stays up and takes the lease when it comes.
+  IPv6 addresses come from router advertisements (with static addresses too). Without a lease within 30 s the
+  start fails; a permanent tunnel stays up and takes the lease when it comes.
 - **Down:** the port goes back to the main network without addresses, down and with its MTU.
 - **Without the cable** programs in the tunnel have no network; with DHCP the tunnel takes a lease again when
   the cable returns. A USB adapter unplugged while the tunnel runs is not taken back by itself: stop and start
@@ -424,7 +430,9 @@ DHCP=yes                     # address, gateway and DNS from the network's DHCP 
 ## Security notes
 
 - **Membership of the group `nslanes` is control over all tunnels:** a member can start and stop any tunnel
-  (cutting other users' programs off) and open proxies that every local user can use.
+  (cutting other users' programs off) and open proxies that every local user can use. A member who means harm can also
+  hold up the others' commands for a tunnel, with a helper frozen in the middle (`systemctl --user freeze`);
+  `sudo systemctl stop nslanes@TUNNEL` works all the same.
 - **A host firewall does not protect programs that listen in a tunnel.** The namespace has no firewall of its own, and
   the rules of the main network do not apply there: whoever reaches the tunnel's address – the VPN provider, perhaps
   its other customers, everybody on the cable of a network port – reaches a server a program in the tunnel opens on all
@@ -434,13 +442,18 @@ DHCP=yes                     # address, gateway and DNS from the network's DHCP 
   has it (`nslanes --port`) is an administrator's decision: it needs sudo with a password, outside the group's
   rule. With DHCP, dhcpcd reads what that network sends: its
   unprivileged part parses the packets, the helper runs as its script with `bash -p` (no functions or
-  `BASH_ENV` from the environment), and its state lives in private, non-executable tmpfs in the tunnel.
+  `BASH_ENV` from the environment), and its state lives in private, non-executable tmpfs in the tunnel. The
+  unprivileged part is dhcpcd's own protection: version 7 (Ubuntu 22.04) has none and reads the packets as root, and
+  whoever takes that part over in a newer one gets further than the tunnel. Not for networks you expect that of.
 - The overview shows only your own programs in a tunnel: `ip netns pids` lists processes you may inspect. Whether
   another user's program runs there you learn when a tunnel is refused as being in use.
 - Members can read the health of every tunnel: the VPN server's address, when it last answered, why a start failed.
+  The address is no secret from other local users either (arguments in `ps`, `/etc/netns`).
 - The proxy is open to every local user (127.0.0.1, no password). It can reach the internet through the
   tunnel only: an nftables table inside the tunnel's namespace stops the proxy (uid `nobody`) from reaching
-  the namespace's own addresses, so services that programs in the tunnel bind to localhost stay private.
+  the namespace's own addresses, so services that programs in the tunnel bind to localhost stay private. It takes 256
+  connections at a time, from all users together. Point programs at `127.0.0.1`, not at `localhost`: that may be `::1`,
+  where anybody can listen on the same port.
 - While the proxy is on, its port is held by systemd even when the tunnel is stopped, so no other local user
   can take it over. After *off* the port is free; point programs elsewhere before switching a proxy off.
   Inside the tunnel the proxy refuses to start when a program there already listens on its port 1080: only a listener
@@ -471,7 +484,8 @@ Report vulnerabilities privately – see [SECURITY.md](SECURITY.md).
   socket when `/run/nscd` itself is removed and created again. It does not do so in a mount namespace a program makes
   itself (sandboxes), nor once the tunnel has gone down: a program that lives on then has no network, but names may be
   asked through systemd-resolved outside the tunnel. `nslanes --stop` ends your programs for this reason; do not use
-  `systemctl stop` while some run.
+  `systemctl stop` while some run. A tunnel also goes down when OpenVPN or `dhcpcd` ends, and an OpenVPN server can bring
+  that about.
 - Without a terminal on standard error it goes through a pipe: with `2>&1` its lines and those of standard output may
   swap places.
 - A tunnel that is permanent or was started by hand stays up when its configuration is removed (an on-demand one goes

@@ -42,17 +42,17 @@ EOF
     while :; do
         uptime_now
         (( up_now - touched < 25 )) || { health_touch "$name"; touched=$up_now; }
+        # looked at each time, not only when dhcpcd is silent: a network can make it say something every second
+        if [[ -n $start && -z $reason && ! -e $lease ]] && (( up_now - start >= 30 )); then
+            reason="no lease from a DHCP server on $dev within 30 s (is the cable plugged in, does that network have DHCP?)"
+            kill -TERM "$pid" 2>/dev/null
+        fi
         # dhcpcd logs to the journal (syslog) itself: its copy on stderr is only kept for the message below;
         # what its script (this helper) says goes to the journal from here
         if IFS= read -r -t 1 -u "$fd" line; then
             last=$line
             [[ $line != nslanes:* ]] || printf '%s\n' "$line" >&2
-        elif (( $? > 128 )); then
-            if [[ -n $start && -z $reason && ! -e $lease ]] && (( up_now - start >= 30 )); then
-                reason="no lease from a DHCP server on $dev within 30 s (is the cable plugged in, does that network have DHCP?)"
-                kill -TERM "$pid" 2>/dev/null
-            fi
-        else
+        elif (( $? <= 128 )); then    # not the timeout: dhcpcd has ended
             break
         fi
     done
@@ -69,6 +69,7 @@ EOF
 link_hook() {
     local name=$1
     link_read "$name"
+    interface=$(printable "${interface:-?}")
     # without a lease the carrier decides, not the reason: a pulled cable gives NOCARRIER and a second later EXPIRE
     case ${reason:-} in
         BOUND|RENEW|REBIND|REBOOT|INFORM|STATIC) ;;

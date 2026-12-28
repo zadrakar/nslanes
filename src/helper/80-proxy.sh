@@ -15,21 +15,23 @@ proxy_resume() {
     # one that only closes connections would go on with it for a while; the next connection starts it anew
     ! proxy_closing "$1" || systemctl stop "nslanes-proxy@$1.service" 2>/dev/null || true
 }
-# proxy_closing TUNNEL – its service runs, but outside the tunnel
-proxy_closing() {
-    local pid
-    pid=$(systemctl show -P MainPID "nslanes-proxy@$1.service" 2>/dev/null) && (( ${pid:-0} )) &&
-        [[ $(readlink "/proc/$pid/ns/net") == "$(readlink /proc/1/ns/net)" ]]
+# proxy_where TUNNEL – where its service runs: outside the tunnel (it only closes connections), inside, or nothing
+proxy_where() {
+    local pid net
+    pid=$(env -u NOTIFY_SOCKET systemctl show -P MainPID "nslanes-proxy@$1.service" 2>/dev/null) && (( ${pid:-0} )) &&
+        net=$(readlink "/proc/$pid/ns/net") || return 0
+    if [[ $net == "$(readlink /proc/1/ns/net)" ]]; then echo outside; else echo inside; fi
 }
+proxy_closing() { [[ $(proxy_where "$1") == outside ]]; }
 
-# The first port from PROXY_PORT_BASE that no other tunnel has and nothing listens on
+# proxy_free_port FROM – the first port from there that no other tunnel has and nothing listens on
 proxy_free_port() {
     local f p taken=" "
     for f in "$dropin_dir"/nslanes-proxy@*.socket.d/port.conf; do
         [[ -e $f ]] || continue
         taken+="$(sed -n 's/^ListenStream=.*:\([0-9][0-9]*\)$/\1/p' "$f" | xargs) "
     done
-    for (( p = port_base; p < port_base + 119; p++ )); do
+    for (( p = $1; p < port_base + 119; p++ )); do
         [[ $taken == *" $p "* ]] && continue
         # of the main network, also when called from a shell in a tunnel
         [[ -n $(nsenter --net=/proc/1/ns/net -- ss -Hltn "sport = :$p") ]] && continue
@@ -48,27 +50,44 @@ proxyd() {
 }
 
 proxy_on() {
-    local name=$1 port dropin
+    local name=$1 port dropin tries
     command -v microsocks >/dev/null || die "microsocks is not installed (the proxy needs it)"
     command -v nft >/dev/null || die "nftables (nft) is not installed (the proxy needs it)"
     proxyd >/dev/null || die "systemd-socket-proxyd is not installed (the proxy needs it)"
     systemctl cat nslanes-proxy@.socket >/dev/null 2>&1 || die "the unit nslanes-proxy@.socket is not installed"
     dropin=$(proxy_dropin "$name")
     port=$(proxy_port "$name")
-    if [[ -z $port ]]; then
+    proxy_resume "$name"
+    if [[ -n $port ]]; then    # it stays the same: programs point at it
+        proxy_listen "$name" ||
+            die "the proxy for $name did not start, is port $port taken? (journalctl -u nslanes-proxy@$name.socket)"
+        return 0
+    fi
+    # Nothing listens on a port that somebody has only bound, and somebody may take one just now: when systemd does not
+    # get it, the next one, instead of one that never works
+    port=$port_base
+    for (( tries = 0; tries < 20; tries++ )); do
         shared_lock
-        port=$(proxy_free_port)
+        port=$(proxy_free_port "$port")
         mkdir -p "${dropin%/*}"
         printf '# nslanes: port of the SOCKS5 proxy into the tunnel %s (kept by nslanes --proxy)\n[Socket]\nListenStream=127.0.0.1:%s\n' \
             "$name" "$port" >"$dropin.tmp"
         mv -f "$dropin.tmp" "$dropin"
         shared_unlock
         systemctl daemon-reload
-    fi
-    proxy_resume "$name"
-    systemctl reset-failed "nslanes-proxy@$name.socket" 2>/dev/null || true
-    systemctl enable -q --now "nslanes-proxy@$name.socket" ||
-        die "the proxy for $name did not start, is port $port taken? (journalctl -u nslanes-proxy@$name.socket)"
+        ! proxy_listen "$name" 2>/dev/null || return 0
+        systemctl disable -q "nslanes-proxy@$name.socket" 2>/dev/null || true
+        rm -f "$dropin"
+        rmdir "${dropin%/*}" 2>/dev/null || true
+        port=$(( port + 1 ))
+    done
+    systemctl daemon-reload
+    die "the proxy for $name did not start on any of $tries ports (journalctl -u nslanes-proxy@$name.socket)"
+}
+# (two steps: "enable --now" of systemd 255, Ubuntu 24.04, succeeds also when the start fails)
+proxy_listen() {
+    systemctl reset-failed "nslanes-proxy@$1.socket" 2>/dev/null || true
+    systemctl enable -q "nslanes-proxy@$1.socket" && systemctl start "nslanes-proxy@$1.socket"
 }
 
 proxy_off() {

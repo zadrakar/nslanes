@@ -182,6 +182,8 @@ wait "$full_pid"; r cat /tmp/other-full.log
 expect 'the helper has ended with its caller' 'rc=1' -- pgrep -f '^/bin/bash -p /usr/local/libexec/nslanes-helper stop test'
 pkill -u tester -x sleep
 expect_T 'start again' '\[rc=0' "sudo -n $helper start test"
+echo '##### the runtime directory of somebody else is not used'
+expect_T 'after su' '^through.*rc=0' 'XDG_RUNTIME_DIR=/run/user/0 nslanes test echo through'
 echo '##### umask'
 expect_T 'umask kept' '0077' 'umask 077; nslanes test sh -c umask'
 echo '##### foreign namespace and interface of the same name'
@@ -352,6 +354,17 @@ echo '##### a proxy switched on from a shell in a tunnel: the ports of the main 
 (setsid python3 -m http.server --bind 127.0.0.1 1082 >/dev/null 2>&1 &); sleep 1
 expect_T 'a port taken outside is skipped' '127\.0\.0\.1:1083.*rc=0' 'nslanes test nslanes --proxy wgx on'
 T 'nslanes --proxy wgx off'
+# bound without listening: ss does not show it
+(setsid setpriv --reuid=65534 --regid=65534 --clear-groups python3 -c 'import socket,time; s=socket.socket(); s.bind(("127.0.0.1",1084)); time.sleep(60)' >/dev/null 2>&1 &); sleep 1
+wg_tunnel bound wgsrv 127.0.0.1:51820 10.99.0.11
+expect 'ss does not show the port' '^\[rc=0' -- ss -Hltn 'sport = :1084'
+expect_T 'a port that cannot be had is skipped' '127\.0\.0\.1:1085.*rc=0' 'nslanes --proxy bound on'
+expect_T 'the proxy works there' '200.*rc=0' 'curl -s -m 10 -o /dev/null -w "%{http_code}\n" -x socks5h://127.0.0.1:1085 http://10.99.0.1:8000/'
+T 'nslanes --proxy bound off; nslanes --stop -y bound'
+sed -i '/^Address/a ListenPort = 51820' /etc/nslanes/tunnels/bound.conf
+expect_T 'a ListenPort that is taken: the reason' 'has another program its ListenPort.*rc=1' 'nslanes bound true'
+sed -i '/^ListenPort/d' /etc/nslanes/tunnels/bound.conf
+expect_T 'without it' '\[rc=0' 'nslanes bound true'
 
 echo '##### an exclusive group: a proxy connection takes no tunnel down that was started by hand, a program does'
 echo 'EXCLUSIVE="grp"' >>/etc/nslanes/nslanes.conf

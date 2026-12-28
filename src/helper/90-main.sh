@@ -102,6 +102,8 @@ case $cmd in
             tunnel_watch "$1" "$(tunnel_type "$1")"
         fi
         tunnel_down "$1"
+        # a proxy in there goes too: PartOf= passes on a stop, but not that the tunnel has ended by itself
+        [[ $(proxy_where "$1") != inside ]] || env -u NOTIFY_SOCKET systemctl stop --no-block "nslanes-proxy@$1.service" 2>/dev/null || true
         rm -f "$held_dir/$1"
         reason_by_result "$1" "${SERVICE_RESULT:-success}"
         ;;

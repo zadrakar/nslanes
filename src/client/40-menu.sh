@@ -274,7 +274,7 @@ menu_firefox() {
     type -P firefox >/dev/null || { report bad "firefox is not installed"; return 1; }
     [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || { report bad "Firefox needs a graphical session"; return 1; }
     menu_up "$t" || return 1
-    file=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/nslanes-menu.XXXXXX")
+    file=$(mktemp "$nsl_tmp/nslanes-menu.XXXXXX")
     progress "starting Firefox in $t"
     NSLANES_ERRFILE=$file setsid -f "$self" "$t" firefox </dev/null >/dev/null 2>&1
     # its error, or itself in the tunnel, within a few seconds

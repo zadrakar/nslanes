@@ -59,7 +59,7 @@ family_selftest() {
         echo "the kernel has no IPv6"
         return 0
     fi
-    dir=$(mktemp -d "$tmp_dir/selftest.XXXXXX")
+    dir=$(mktemp -d "$tmp_dir/selftest.XXXXXX") || { echo "no temporary directory in $tmp_dir"; return 0; }
     seccomp_filter "$f" >"$dir/$f.bpf"
     echo 'nameserver 127.0.0.1' >"$dir/resolv"
     chmod 755 "$dir"

@@ -129,9 +129,20 @@ link_find() {
         die "network device $link_dev is not in the main network (not plugged in, or another tunnel has it)"
 }
 
-nm_running() { command -v nmcli >/dev/null && [[ $(timeout 5 nmcli -t -g RUNNING general 2>/dev/null) == running ]]; }
-# nm_state DEVICE – NetworkManager's state of it: "10 (unmanaged)" …, or nothing
-nm_state() { timeout 5 nmcli -t -g GENERAL.STATE device show "$1" 2>/dev/null || true; }
+# (one that does not answer in time, status 124, runs)
+nm_running() {
+    local out rc=0
+    command -v nmcli >/dev/null || return 1
+    out=$(timeout 5 nmcli -t -g RUNNING general 2>/dev/null) || rc=$?
+    [[ $out == running || $rc == 124 ]]
+}
+# nm_state DEVICE – NetworkManager's state of it: "10 (unmanaged)" …, nothing for one it does not know (status 10), "?" when
+# it cannot be asked
+nm_state() {
+    local out rc=0
+    out=$(timeout 5 nmcli -t -g GENERAL.STATE device show "$1" 2>/dev/null) || rc=$?
+    case $rc in 0) echo "$out" ;; 10) ;; *) echo '?' ;; esac
+}
 # nm_leaves STATE – unmanaged, or not known to it at all (100 is "connected")
 nm_leaves() { [[ -z $1 || $1 =~ ^10($|\ ) ]]; }
 
@@ -156,6 +167,7 @@ link_check() {
         die "$dev carries a default route of the main network – the network manager must leave the port to nslanes: $fix"
     if nm_running; then
         state=$(nm_state "$dev")
+        [[ $state != '?' ]] || die "NetworkManager does not say whether it manages $dev – try again"
         nm_leaves "$state" ||
             die "NetworkManager manages $dev – it would configure the port whenever the tunnel is down: $fix"
     fi

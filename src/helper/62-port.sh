@@ -107,7 +107,7 @@ port_apply() {
     else
         for (( n = 0; n < 50; n++ )); do
             state=$(nm_state "$port_dev")
-            ! nm_leaves "$state" || break
+            [[ $state != '?' ]] && ! nm_leaves "$state" || break
             sleep 0.1
         done
     fi

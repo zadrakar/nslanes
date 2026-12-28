@@ -17,6 +17,10 @@ StartLimitIntervalSec=0
 Type=notify
 NotifyAccess=all
 RemainAfterExit=yes
+# Not the system's defaults: others wait 120 s for the lock of a start or a stop. An OpenVPN server may ask for many
+# goodbyes (explicit-exit-notify).
+TimeoutStartSec=90
+TimeoutStopSec=30
 ExecStart=@LIBEXECDIR@/nslanes-helper up %i
 ExecStopPost=@LIBEXECDIR@/nslanes-helper down %i
 

@@ -67,7 +67,7 @@ fi
 
 # The environment goes through a file: sudo would clear it, and in the arguments it would show up in ps.
 # The inner step deletes the file right after reading it.
-envfile=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/nslanes-env.XXXXXX")
+envfile=$(mktemp "$nsl_tmp/nslanes-env.XXXXXX")
 errfile=
 trap 'rm -f -- "$envfile" ${errfile:+"$errfile"}' EXIT
 # no trap for INT: a program may handle Ctrl+C and go on, and its own exit status counts
@@ -85,7 +85,7 @@ if [[ -t 2 ]]; then
     sudo -n "$helper" run ${family:+"-$family"} "$tunnel" "$self" "$inside" "$envfile" "$@" || rc=$?
 else
     # standard error goes on as it comes; only its end is kept, for the notification
-    errfile=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/nslanes-err.XXXXXX")
+    errfile=$(mktemp "$nsl_tmp/nslanes-err.XXXXXX")
     exec {errpipe}> >(trap '' INT TERM HUP; exec tee >(exec tail -c 4096 >"$errfile") >&2)
     tee_pid=$!
     sudo -n "$helper" run ${family:+"-$family"} "$tunnel" "$self" "$inside" "$envfile" "$@" 2>&"$errpipe" || rc=$?

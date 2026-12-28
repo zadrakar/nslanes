@@ -54,6 +54,7 @@ push "\"verb\" 9"
 push "'verb' 9"
 push "\\ verb 9"
 push " verb 9"
+push "bind-dev lo"
 keepalive 10 60
 script-security 2
 auth-user-pass-verify /root/ovauth.sh via-file
@@ -135,17 +136,44 @@ r kill -USR1 "$ovpid"
 for i in $(seq 30); do (( $(init) > n0 )) && break; sleep 1; done
 if (( i < 30 )); then verdict PASS 'reconnect' "after ${i}s"; else verdict FAIL 'reconnect'; fi
 r journalctl -b --no-pager -o cat -u nslanes@ov -g 'SIGUSR1|ovpn-up|Initialization Sequence'
+expect 'the pushed bind-dev is ignored' 'removed by filter: .bind-dev' -- journalctl -b --no-pager -o cat -u nslanes@ov -g 'removed by filter: .bind'
+expect 'also at the reconnect' 'rc=1' -- journalctl -b --no-pager -o cat -u nslanes@ov -g 'Using bind-dev'
 expect_T 'through the tunnel after the reconnect' '200.*rc=0' 'nslanes ov curl -s -m 5 -o /dev/null -w "%{http_code}\n" http://10.98.0.1:8000/'
 expect 'the unit stays active' '(^|[^n])active.*rc=0' -- systemctl is-active nslanes@ov
 sleep 14; expect 'no gap during the reconnect' 'without a default route: 0 .*another device seen: 0' -- cat /tmp/gap.log
 
+echo '##### packets of another local user to the port of OpenVPN: neither the journal nor the tunnel suffers'
+# nobody has not even a login; the port is on all addresses
+cat >/tmp/flood.py <<'EOF2'
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+n, end = 0, time.time() + 6
+while time.time() < end:
+    s.sendto(b"x" * 40, ("127.0.0.1", int(sys.argv[1])))
+    n += 1
+print("sent", n)
+EOF2
+port=$(ss -Huanp | sed -n 's/.* [^ ]*:\([0-9]*\) .*"openvpn",pid='"$ovpid"',.*/\1/p' | head -n 1); echo "port ${port:-NONE}"
+head -c 30000000 /dev/zero >/tmp/30M; rejected() { journalctl -b -q --no-pager -o cat -u nslanes@ov -g 'packet rejected' | wc -l; }
+n0=$(rejected)
+setpriv --reuid=65534 --regid=65534 --clear-groups python3 /tmp/flood.py "$port" & flood=$!
+sleep 1
+expect_T '30 MB through the tunnel meanwhile' '200 [0-4]\..*rc=0' 'nslanes ov curl -s -m 20 -o /dev/null -w "%{http_code} %{time_total}\n" http://10.98.0.1:8000/30M'
+wait "$flood"; sleep 1; n1=$(rejected)
+check "a few lines in the journal ($n0 → $n1)" test "$n1" -gt "$n0" -a "$n1" -lt $(( n0 + 2000 ))
+rm /tmp/30M
+
 echo '##### openvpn killed alone (SIGTERM): unit fails, everything cleaned up'
+T 'curl -s -m 10 -o /dev/null -x socks5h://127.0.0.1:1081 http://10.98.0.1:8000/'
+expect 'the proxy runs' '^active' -- systemctl is-active nslanes-proxy@ov.service
 r kill -TERM "$ovpid"
 sleep 4
 expect 'openvpn killed: the unit fails' 'failed' -- systemctl is-active nslanes@ov
 expect 'openvpn killed: the reason' 'openvpn ended' -- journalctl -b --no-pager -o cat -u nslanes@ov -n 4
 expect 'openvpn killed: the reason is kept' 'openvpn ended' -- cat /run/nslanes/health/ov.failed
 expect 'openvpn killed: no namespace left' '!ov' -- ip netns list
+expect 'openvpn killed: the proxy in it has ended too' '^inactive' -- systemctl is-active nslanes-proxy@ov.service
+expect 'through the proxy, which starts the tunnel again' '200.*rc=0' -- curl -s -m 20 -o /dev/null -w "%{http_code}\n" -x socks5h://127.0.0.1:1081 http://10.98.0.1:8000/
 r ip -br link
 T 'nslanes'
 pkill -x sleep || true
@@ -164,6 +192,44 @@ expect_T 'two configurations' 'has several configurations.*rc=1' 'nslanes both t
 expect_T 'ovpn-up is not for the group' 'password is required.*rc=1' 'sudo -n /usr/local/libexec/nslanes-helper ovpn-up ov'
 T 'script_type=up dev=ov-ov /usr/local/libexec/nslanes-helper ovpn-up ov'
 expect 'ovpn-up only from its unit' 'runs only as OpenVPN.*rc=125' -- /usr/local/libexec/nslanes-helper ovpn-up ov
+
+echo '##### a server that asks: a token, a restart and then a refusal with a question – nobody is asked, the tunnel ends'
+sed -e 's/^port .*/port 1197/; s/^dev .*/dev tunsrv4/; s/^server .*/server 10.95.0.0 255.255.255.0/; /^server-ipv6/d; /^push/d; /^auth-user-pass-verify/d' /root/pki/server.conf >/root/pki/server4.conf
+printf 'management 127.0.0.1 7600\nmanagement-client-auth\npush "auth-token testtoken"\n' >>/root/pki/server4.conf
+cat >/root/asks.py <<'EOF2'
+import socket, threading
+s = socket.create_connection(("127.0.0.1", 7600))
+n = 0
+def send(line):
+    print(">>", line, flush=True)
+    s.sendall((line + "\n").encode())
+for line in s.makefile():
+    if line.startswith((">CLIENT:CONNECT", ">CLIENT:REAUTH")):
+        _, cid, kid = line.strip().split(",")
+        n += 1
+        if n == 1:
+            send(f"client-auth-nt {cid} {kid}")
+            threading.Timer(3, send, [f"client-kill {cid}"]).start()
+        else:
+            send(f'client-deny {cid} {kid} "test" "CRV1:R:c3RhdGU:dXNlcg==:text of the server"')
+EOF2
+ovpn_daemon /root/pki/server4.conf /root/server4.log; sleep 1
+python3 /root/asks.py >/root/asks.log 2>&1 </dev/null & asks=$!
+sed 's/^remote .*/remote 127.0.0.1 1197/' /etc/nslanes/tunnels/ov.ovpn >/etc/nslanes/tunnels/ovasks.ovpn
+cp -p /etc/nslanes/tunnels/ov.auth /etc/nslanes/tunnels/ovasks.auth; chmod 600 /etc/nslanes/tunnels/ovasks.*
+expect_T 'it connects' '\[rc=0' 'sudo -n /usr/local/libexec/nslanes-helper start ovasks'
+wait_for 30 is_down ovasks
+expect 'the server has asked' 'client-deny' -- cat /root/asks.log
+expect 'the tunnel has ended' '^failed' -- systemctl is-active nslanes@ovasks
+expect 'nobody is asked' '^none' -- sh -c 'ls -A /run/systemd/ask-password | grep . || echo none'
+expect 'the reason' 'refused the user name or password' -- cat /run/nslanes/health/ovasks.failed
+kill "$asks"
+echo '##### a key with a passphrase: said, not asked for'
+openssl pkey -in /root/pki/client.key -aes256 -passout pass:test -out /root/pki/client-enc.key
+{ printf 'client\nproto udp\nremote 127.0.0.1 1194\n'
+  for b in ca:ca.crt cert:client.crt key:client-enc.key; do printf '<%s>\n' "${b%%:*}"; cat "/root/pki/${b#*:}"; printf '</%s>\n' "${b%%:*}"; done; } >/etc/nslanes/tunnels/ovenc.ovpn
+chmod 600 /etc/nslanes/tunnels/ovenc.ovpn
+expect_T 'a key with a passphrase' 'wants to ask for a password.*rc=1' 'timeout 30 nslanes ovenc true'
 
 echo '##### certificate only (no user name), TCP, two remotes: the first refuses, the second by name; tls-auth'
 # a second server as many own and company servers are set up; the name resolves in the main network (/etc/hosts)
@@ -254,7 +320,7 @@ sed -i '$d' /etc/nslanes/nslanes.conf
 expect_T 'an option after the tunnel' 'goes before the tunnel: nslanes -6 ovcert curl.*rc=1' 'nslanes ovcert -6 curl'
 
 expect_T 'proxy off' 'is off.*rc=0' 'nslanes --proxy ov off'
-failed_units nslanes@ovbad.service nslanes@ovdead.service nslanes@ovx-dead.service
+failed_units nslanes@ovasks.service nslanes@ovenc.service nslanes@ovbad.service nslanes@ovdead.service nslanes@ovx-dead.service
 r journalctl -b --no-pager -o cat -p warning -u 'nslanes*'
 denials
 end_test

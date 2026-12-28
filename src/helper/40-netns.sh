@@ -121,7 +121,7 @@ wg_up() {
     if (( ${#mtu[@]} )); then
         ip -n "$name" link set "$iface" mtu "${mtu[0]}" || die "$conf: the MTU ${mtu[0]} was refused"
     fi
-    ip -n "$name" link set "$iface" up
+    ip -n "$name" link set "$iface" up || die "$conf: $iface could not be brought up – has another program its ListenPort?"
     # Routes from AllowedIPs (0.0.0.0/0 and ::/0 = default route), as wg-quick does: not where one through the tunnel is
     # there already (Address with its network, 10.0.0.2/24, gives one)
     for cidr in $routes; do

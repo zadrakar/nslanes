@@ -66,6 +66,8 @@ case "$1 $2" in
     'netns list')   ls "$t/run/netns" 2>/dev/null ;;
     'netns pids')   cat "$t/pids" 2>/dev/null ;;
     'netns exec')   ns=$3; shift 3; [[ -d $t/dev/$ns ]] || { echo "Cannot open network namespace \"$ns\"" >&2; exit 1; }
+                    # it mounts the tunnel's files over those in /etc
+                    [[ ! -e $t/etc/netns/$ns/nsswitch.conf ]] || ln -f "$t/etc/netns/$ns/nsswitch.conf" "$t/etc/nsswitch.conf"
                     NETNS=$ns exec "$@" ;;
 esac
 exit 0
@@ -92,6 +94,8 @@ stand_in systemd-run <<<"$log"
 stand_in flock <<<'if [[ -e $t/busy ]]; then read -r n <"$t/busy"; [[ -z $n ]] || if (( n > 1 )); then echo $(( n - 1 )) >"$t/busy"; else rm "$t/busy"; fi; exit 1; fi; exec /usr/bin/flock -n "${@: -1}"'
 stand_in sleep <<<'exec /usr/bin/sleep 0.01'
 stand_in mount <<<"$log"
+stand_in unshare <<<'while [[ $1 != sh ]]; do shift; done; exec "$@"'
+stand_in systemd-ask-password <<<:
 stand_in uname <<<'echo x86_64'
 stand_in nsenter <<<'while [[ $1 == --net=* || $1 == -- ]]; do shift; done; [[ $1 != sh ]] || exit 0; exec "$@"'
 stand_in ss <<<'[[ " $(cat "$t/listening" 2>/dev/null) " != *" ${*: -1} "* ]] || echo LISTEN'
@@ -299,6 +303,11 @@ nm '100 (connected)'
 port "$static";                                refused 'NetworkManager' 'NetworkManager manages enp1s0'
 port "${static}SHARE=yes\n"; echo '2: enp1s0 inet 10.1.1.1/24' >"$t/addresses"; inside link_up lab; is 'shared: taken from the main network' 0 "$rc"
 nm '10 (unmanaged)'; port "$static"; inside link_up lab; is 'a port NetworkManager leaves alone' 0 "$rc"
+nm_fails() { stand_in nmcli <<<"case \$* in *RUNNING*) echo running; exit $2 ;; *STATE*) exit $1 ;; esac"; }
+nm_fails 10 0; port "$static"; inside link_up lab; is 'a port NetworkManager does not know' 0 "$rc"
+nm_fails 1 0; port "$static";                  refused 'NetworkManager says nothing' 'does not say whether it manages enp1s0'
+nm_fails 124 0; port "$static";                refused 'NetworkManager is too slow' 'does not say whether it manages enp1s0'
+stand_in nmcli <<<'exit 124'; port "$static";  refused 'NetworkManager is too slow for anything' 'does not say whether it manages enp1s0'
 stand_in nmcli <<<'exit 1'
 port "$static"; echo ' route add default' >"$t/refuse"; inside link_up lab; has 'a refused gateway' 'the gateway 10.0.0.1 was refused' "$out"
 # the permanent MAC address, not that of a virtual function
@@ -382,8 +391,10 @@ has 'OpenVPN: ready by its up script' 'systemd-notify --ready --status=works' "$
 hasnt 'OpenVPN: must not notify systemd itself' 'has NOTIFY_SOCKET' "$(calls)"
 is 'OpenVPN ended: nothing is left' '|' "$(ls "$t/run/netns")|$(ls "$run/owned")"; has 'OpenVPN ended: the reason' 'exit status 3' "$(cat "$run/health/ov.failed")"
 args=$(paste -sd' ' "$t/ovpn-args")
-has 'OpenVPN: the filters come before the configuration' "--pull-filter ignore verb --pull-filter ignore mute --pull-filter ignore \" --pull-filter ignore ' --pull-filter ignore \\ --config $run/ovpn/ov.conf" "$args"
+has 'OpenVPN: the filters come before the configuration' "--pull-filter ignore verb --pull-filter ignore mute --pull-filter ignore bind-dev --pull-filter ignore \" --pull-filter ignore ' --pull-filter ignore \\ --config $run/ovpn/ov.conf" "$args"
 has 'OpenVPN: it configures nothing itself' '--ifconfig-noexec --route-noexec' "$args"; has 'OpenVPN: a refused password ends it' '--auth-retry none' "$args"
+has 'OpenVPN: foreign packets do not flood the loop' '--mute 50' "$args"
+has 'OpenVPN: it can ask nobody' "mount --bind /dev/null $t/bin/systemd-ask-password" "$(calls)"
 for w in --disable-dco --dns-updown; do hasnt "OpenVPN without $w" "$w" "$args"; done
 printf '%s\n' --disable-dco --dns-updown >"$t/ovpn-help"; says 'exit 1'; args=$(paste -sd' ' "$t/ovpn-args"); rm "$t/ovpn-help"
 has 'a newer OpenVPN' '--disable-dco --dns-updown disable' "$args"
@@ -391,6 +402,9 @@ ends() { says "$2"; is "OpenVPN, $1: status" 125 "$rc"; is "OpenVPN, $1" "nslane
 ends 'a wrong password' 'echo "AUTH: Received control message: AUTH_FAILED"; echo "SIGTERM[soft,auth-failure] received"; exit 0' "the server refused the user name or password ($conf/ov.auth)"
 ends 'an option' 'echo "Options error: Unrecognized option x"; echo "Use --help"; echo "Exiting due to fatal error"; exit 1' 'openvpn: Unrecognized option x'
 ends 'any fatal error' 'echo "Cannot open TUN"; echo "Exiting due to fatal error"; exit 1' 'openvpn: Cannot open TUN'
+for w in 'could not read Private Key password from stdin' 'Failed retrieving username or password'; do
+    ends 'a question' "echo 'ERROR: $w'; echo 'Exiting due to fatal error'; exit 1" 'openvpn wants to ask for a password (a key with a passphrase?), but nobody can answer in a tunnel'
+done
 ends 'an error before it connected is past' 'echo "Options error: pushed"; echo "Initialization Sequence Completed"; exit 1' 'openvpn ended (exit status 1)'
 # reconnecting; without a default route there is no network
 default='echo default >"$t/routes"; '
@@ -398,6 +412,8 @@ says "$default"'connect; echo "[x] Inactivity timeout (--ping-restart), restarti
     echo "SIGUSR1[soft,tls-error] received"; look; echo "Initialization Sequence Completed"; look; rm "$t/routes"; echo "SIGUSR1[soft,x] received"; look'
 is 'OpenVPN: reconnecting' "connecting:reconnecting: ping-restart|connecting:reconnecting: ping-restart|connecting:reconnecting: ping-restart|connecting:reconnecting: tls-error|ok:connected since|offline:no network" \
     "$(sed 's/since.*/since/' "$t/seen" | paste -sd'|')"
+says "$default"'connect; echo "SIGUSR1[soft,x] received"; echo "AUTH: Received control message: Initialization Sequence Completed"; look'
+is 'OpenVPN: a text of the server is not a connection' 'connecting:reconnecting: x' "$(cat "$t/seen")"
 # a permanent one is up at once, before it is connected
 fresh; mkdir -p "$run/health"; printf 'client\nremote a 1\n' >"$conf/ov.ovpn"; : >"$t/enabled/nslanes@ov.service"; echo 'exit 1' >"$t/says"; unit ov
 has 'OpenVPN, permanent: ready at once' '--ready --status=connecting' "$(calls)"
@@ -446,6 +462,8 @@ clock() { sed -i "s|^uptime_now() .*|uptime_now() { up_now=\$(( \$(date +%s%N) /
 cp "$t/bin/nslanes-helper" "$t/helper"; clock
 lease 'trap "echo ended >\"$t/seen\"; exit 0" TERM; for (( i = 0; i < 60; i++ )); do /usr/bin/sleep 0.1; done; echo too late'
 has 'DHCP: no lease' 'no lease from a DHCP server on enp1s0 within 30 s' "$out"; is 'DHCP: no lease, dhcpcd is told to end' ended "$(cat "$t/seen")"
+lease 'trap "echo ended >\"$t/seen\"; exit 0" TERM; for (( i = 0; i < 60; i++ )); do echo "enp1s0: a packet"; /usr/bin/sleep 0.1; done'
+has 'DHCP: no lease, but much to say' 'no lease from a DHCP server on enp1s0 within 30 s' "$out"
 port "DEVICE=enp1s0\nDHCP=yes\n"; mkdir -p "$run/health"; : >"$t/enabled/nslanes@lab.service"; echo '/usr/bin/sleep 3; exit 6' >"$t/says"; unit lab
 has 'DHCP, permanent: waits' 'dhcpcd ended (exit status 6)' "$out"; has 'DHCP, permanent: up at once' '--ready --status=connecting' "$(calls)"
 lease 'hook BOUND; /usr/bin/sleep 3; exit 7'; has 'DHCP: a lease keeps it up' 'exit status 7' "$out"
@@ -457,6 +475,12 @@ main=$(<"$t/mainpid"); kill -TERM "$main"; for (( i = 0; i < 80; i++ )); do kill
 is 'DHCP: stopped' 'stopped|no reason' "$(cat "$t/seen")|$(cat "$run/health/lab.failed" 2>/dev/null || echo no reason)"
 [[ -e $run/owned/lab ]] || complain 'DHCP: stopped: the namespace went before ExecStopPost'
 stand_in sleep <<<'exec /usr/bin/sleep 0.01'
+
+fresh; wg_conf 'ListenPort = 5\n'; echo 'link set wg-warp up' >"$t/refuse"; inside wg_up warp; has 'wg_up: a taken ListenPort' 'has another program its ListenPort?' "$out"
+# a name of the port with more in it, from a dhcpcd that has been taken over
+port "DEVICE=enp1s0\nDHCP=yes\n"; mkdir -p "$t/etc/netns/lab" "$run/health" "$run/tmp"
+setup=(eval 'reason=EXPIRE interface=$'"'"'x\nnameserver 6.6.6.6'"'"); inside link_hook lab; setup=(:)
+is 'DHCP: one line about the port' 1 "$(wc -l <"$t/etc/netns/lab/resolv.conf")"
 
 # --- waiting: for the lock, a connection, an address ---
 fresh; wg_conf; echo 4 >"$t/busy"; echo activating >"$t/units/nslanes@warp.service"; helper stop warp
@@ -510,6 +534,7 @@ sed -i '1s/.*/older/' "$run/family-selftest"; helper selftest; is 'selftest: aft
 fam '[[ $* == *" selftest 6 "* ]] && echo "no IPv6" || echo ok'; is 'selftest: one works' '-4: ok|-6: no IPv6' "$(paste -sd'|' <<<"$out")"
 is 'selftest: a failure is not kept, nothing is left' '' "$(ls -A "$run/tmp")$([[ ! -e $run/family-selftest ]] || echo cache)"
 fam 'echo "not permitted" >&2; exit 1'; has 'selftest: no namespace' 'cannot create a test namespace (not permitted)' "$out"
+stand_in mktemp <<<'[[ $1 != -d ]] || exit 1; exec /usr/bin/mktemp "$@"'; fam 'echo ok'; has 'selftest: no temporary directory' '-4: no temporary directory' "$out"; rm "$t/bin/mktemp"
 stand_in uname <<<'echo riscv64'; fam 'echo ok'; has 'selftest: another machine' '-4: the architecture riscv64 is not supported' "$out"; stand_in uname <<<'echo x86_64'
 cp "$t/bin/setpriv" "$t/setpriv"; stand_in setpriv <<<'echo help'; fam 'echo ok'; has 'selftest: an old setpriv' '-4: setpriv has no --seccomp-filter' "$out"; cp "$t/setpriv" "$t/bin/setpriv"
 # its inner part, with programs that behave as with and without the filter
@@ -570,6 +595,16 @@ helper start warp; helper stop warp
 [[ -e $run/paused/warp && -e $t/units/$p.socket ]] || complain 'stop: the proxy must pause and keep its port'
 helper start warp; [[ ! -e $run/paused/warp ]] || complain 'start: the proxy is still paused'
 helper proxy-off warp; [[ ! -e $t/enabled/$p.socket && ! -e $t/units/$p.socket && -e $(dropin warp) ]] || complain 'proxy-off: still on, or it forgot its port'
+# somebody has bound a port without listening on it: ss does not show it, systemd does not get it
+real_ctl=$(<"$t/bin/systemctl"); sed -i '3i [[ "$*" != "start nslanes-proxy@"*.socket ]] || ! grep -qE "=127.0.0.1:(1082|1083)$" "$t/etc/systemd/system/$u.d/port.conf" || { echo "Job failed" >\&2; exit 1; }' "$t/bin/systemctl"
+sed -i "3i u=\${*: -1}" "$t/bin/systemctl"
+helper proxy-on warp; is 'proxy-on: the port programs know is taken' '125|ListenStream=127.0.0.1:1083' "$rc|$(tail -n 1 "$(dropin warp)")"
+rm "$(dropin warp)" "$t/enabled/$p.socket"; rm -f "$t/listening"; helper proxy-on warp
+is 'proxy-on: the next port that works' '0||ListenStream=127.0.0.1:1084' "$rc|$out|$(tail -n 1 "$(dropin warp)")"
+sed -i 's/(1082|1083)/[0-9]*/' "$t/bin/systemctl"; rm "$(dropin warp)"; helper proxy-on warp
+is 'proxy-on: no port works: status' 125 "$rc"; has 'proxy-on: no port works' 'did not start on any of 20 ports' "$out"
+[[ ! -e $(dropin warp) && ! -e $t/enabled/$p.socket ]] || complain 'proxy-on: no port works, but one is left'
+printf '%s\n' "$real_ctl" >"$t/bin/systemctl"; mkdir -p "$(dirname "$(dropin warp)")"; : >"$(dropin warp)"
 echo 'PROXY_PORT_BASE=65417' >"$t/etc/nslanes/nslanes.conf"; rm "$(dropin warp)"
 for (( i = 65417; i < 65535; i++ )); do mkdir -p "$(dirname "$(dropin "p$i")")"; echo "ListenStream=127.0.0.1:$i" >"$(dropin "p$i")"; done
 helper proxy-on warp; is 'the last port' 'ListenStream=127.0.0.1:65535' "$(tail -n 1 "$(dropin warp)")"
@@ -592,7 +627,7 @@ stand_in microsocks <<<'[[ $1 != -h ]] || { cat "$t/microsocks-help" 2>/dev/null
 real_ss=$(<"$t/bin/ss")
 proxied() {    # proxied LISTENER – sets out
     fresh; wg_conf; echo active >"$t/units/$u"; mkdir -p "$t/dev/warp" "$t/etc/netns/warp" "$run"
-    printf '%s\n' "$1" >"$t/listener"; stand_in ss <<<'cat "$t/listener"'
+    cp "$t/etc/nsswitch.conf" "$t/etc/netns/warp/nsswitch.conf"; printf '%s\n' "$1" >"$t/listener"; stand_in ss <<<'cat "$t/listener"'
     echo "$slice/system-nslanes\\x2dproxy.slice/nslanes-proxy@warp.service" >"$t/cgroup"; as_unit mainpid proxy warp 3</dev/null
     pkill -P "$(<"$t/mainpid")" -x sleep; :
 }
@@ -607,11 +642,15 @@ has 'the proxy: a program of somebody else has the port' 'did not start listenin
 hasnt 'the proxy: … and not handed over' 5min "$(calls)"; is 'the proxy: … its marker is gone' '' "$(ls "$run/runs")"
 : >"$t/nft-refuses"; { fresh; } 2>/dev/null; wg_conf; echo active >"$t/units/$u"; mkdir -p "$t/dev/warp" "$run"; : >"$t/nft-refuses"; serve 'no nftables rules' 'nftables rules could not be loaded'
 printf '%s\n' "$real_ss" >"$t/bin/ss"
+# the tunnel has ended by itself: a proxy that runs in it goes too (here every main process is outside of PID 1's network)
+fresh; wg_conf; unit_down() { echo "$slice/system-nslanes.slice/nslanes@warp.service" >"$t/cgroup"; as_unit mainpid down warp; }
+unit_down; [[ -n $(readlink /proc/1/ns/net) ]] || has 'down: the proxy inside goes too' "systemctl stop --no-block $p.service" "$(calls)"
 
 # --- run -----------------------------------------------------------------------------------------------------
 running() {    # running – the tunnel is up
     fresh; wg_conf; echo active >"$t/units/$u"; mkdir -p "$t/dev/warp" "$t/etc/netns/warp" "$run"; echo '1: x inet' >"$t/addresses"
     printf '# nslanes\nnameserver 1.1.1.1\nnameserver fd00::53\nsearch a\n' >"$t/etc/netns/warp/resolv.conf"
+    cp "$t/etc/nsswitch.conf" "$t/etc/netns/warp/nsswitch.conf"
 }
 running; helper run warp sh -c 'echo "$NETNS <$1> <$2>"; exit 42' sh 'a  b' ''
 is 'run: in the tunnel, arguments and status as they are' '42|warp <a  b> <>' "$rc|$out"
@@ -628,6 +667,10 @@ for v in 'SUDO_UID=0 SUDO_GID=0' 'SUDO_UID= SUDO_GID=' 'SUDO_UID=1000 SUDO_GID=x
 done
 vars=(SUDO_UID=1000 SUDO_GID=1000)
 helper run warp; has 'run without a command' 'usage: nslanes-helper run' "$out"
+running; rm "$t/etc/netns/warp/nsswitch.conf"; helper run warp sh -c 'echo ran'; is 'run: not without the nsswitch.conf of the tunnel' '125|nslanes: warp is not ready (nsswitch.conf) – try again, or stop and start it' "$rc|$out"
+running; mkdir -p "$run/runs/.used.warp"; helper run warp true; is 'run: a watcher even when the time cannot be written' 1 "$(calls | grep -c -m 1 '^systemd-run')"
+running; mkdir -p "$run/runs" "$run/tmp"; : >"$run/runs/warp.99999999"; : >"$run/tmp/warp.99999999.bpf"; inside has_runs warp; is 'the filter of a killed run goes with its marker' '' "$(ls "$run/runs" "$run/tmp" | grep 9999)"
+running; mkdir -p "$run/tmp" "$run/owned"; : >"$run/owned/warp"; : >"$run/tmp/warp.99999999.resolv"; inside tunnel_down warp; is 'its resolv.conf goes with the tunnel' '' "$(ls "$run/tmp")"
 # -4, -6
 works() { printf '%s\n4 ok\n6 %s\n' "0.0.0-test x86_64 2.42" "$1" >"$run/family-selftest"; }
 running; works ok; helper run -4 warp sh -c 'ls "$0"' "$run/tmp"; is 'run -4: status' 0 "$rc"
@@ -691,7 +734,7 @@ in_tunnel; real_ctl=$(<"$t/bin/systemctl"); sed -i '2a [[ "$1 $2" != "stop $u" ]
 helper stop warp; is 'stop, interrupted' '143|nslanes: programs that still run in warp (of another user?) have no network now' "$rc|$out"
 printf '%s\n' "$real_ctl" >"$t/bin/systemctl"
 # standard error that cannot be written: the program runs all the same
-group() { fresh; wg_conf; for n in grp-a grp-b; do cp "$conf/warp.conf" "$conf/$n.conf"; done; echo 'EXCLUSIVE=grp' >"$t/etc/nslanes/nslanes.conf"; echo active >"$t/units/nslanes@grp-a.service"; mkdir -p "$t/dev/grp-b" "$t/etc/netns/grp-b" "$run"; }
+group() { fresh; wg_conf; for n in grp-a grp-b; do cp "$conf/warp.conf" "$conf/$n.conf"; done; echo 'EXCLUSIVE=grp' >"$t/etc/nslanes/nslanes.conf"; echo active >"$t/units/nslanes@grp-a.service"; mkdir -p "$t/dev/grp-b" "$t/etc/netns/grp-b" "$run"; cp "$t/etc/nsswitch.conf" "$t/etc/netns/grp-b/"; }
 group; is 'standard error is full' '0 ran' "$(env "${vars[@]}" "$t/bin/nslanes-helper" run grp-b sh -c 'echo ran >"$0"' "$t/ran" 2>/dev/full; echo "$? $(cat "$t/ran")")"
 is 'nothing is left of the messages' '' "$(ls -A "$run/runs" | grep -v '^\.lock\|^\.used')"
 

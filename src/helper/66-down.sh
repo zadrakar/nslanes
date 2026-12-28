@@ -23,6 +23,7 @@ tunnel_down() {
     rmdir "/etc/netns/$name" 2>/dev/null || true
     rm -f "$health_dir/$name" "$health_dir/.$name".*
     rm -f "$owned_dir/$name" "$runs_dir/.used.$name" "$ovpn_dir/$name.conf" "$ovpn_dir/$name.conf.tmp" \
-        "$tmp_dir/$name.dhcpcd.conf" "$tmp_dir/$name.lease" "$tmp_dir/$name.port"
+        "$tmp_dir/$name.dhcpcd.conf" "$tmp_dir/$name.lease" "$tmp_dir/$name.port" \
+        "$tmp_dir/$name".*.resolv    # of -4/-6, when the keeper was killed too
 }
 

@@ -25,6 +25,9 @@ something from you or behaves differently.
   do not kill that process.
 - `EXCLUSIVE` with a prefix that contains another one (`proton proton-nl`) is refused: a tunnel belongs to one group.
 
+- OpenVPN: a key with a passphrase no longer makes systemd ask for it; the start fails and says so. Take the passphrase
+  off the key.
+
 ### Added
 
 - Tunnel health: the menu, the overview and `systemctl status` tell when a running tunnel has a problem – the server does
@@ -46,7 +49,7 @@ something from you or behaves differently.
   when a tunnel went down for another.
 - `--help` is short; the details are in `man nslanes`. Mistyped options get a hint, also `nslanes TUNNEL -6 PROGRAM`.
 - Errors come as notifications only when nslanes has no terminal at all, not when just standard error is redirected.
-- OpenVPN: `verb 0` counts as 1 and `mute` is off, so that the log says what happens.
+- OpenVPN: `verb 0` counts as 1 and `mute` is always 50, so that the log says what happens.
 
 ### Fixed
 
@@ -62,10 +65,19 @@ Tunnels:
 - With an error in `nslanes.conf` a stopped tunnel stayed up, its proxy was started over and over, and nslanes blamed sudo.
   Now the error is named, tunnels go down and the proxy closes connections.
 - When the proxy could not start with its tunnel (its port taken), nothing said so.
+- A proxy switched on for the first time got a port it could never have, when a program had bound it without listening. The
+  next port is tried now. On Ubuntu 24.04 nslanes also said that a proxy was on when systemd could not listen on its port.
+- After OpenVPN had ended by itself, its proxy did not work for up to five minutes.
+- An error message with `<…>` in it could be shown wrongly as a notification.
+- nslanes did not work after `su` with the runtime directory of the other user (`XDG_RUNTIME_DIR`).
+- Files of programs killed together with nslanes (`-4`/`-6`) stayed in `/run/nslanes/tmp` until the next boot.
 - WireGuard: a tunnel whose `AllowedIPs` contain the network of its own `Address` (`10.0.0.2/24`) did not start.
 - OpenVPN: certificates with a readable copy before them (easy-rsa) and a comment after `remote`, `proto` or `verb` were
   refused.
+- WireGuard: when another program has the tunnel's `ListenPort`, the reason is said.
 - Network ports: the list and the tunnel could read `SHARE=` differently.
+- Network ports: a network that keeps `dhcpcd` busy without giving a lease could stretch the 30 seconds of a start to 90.
+- Network ports: when NetworkManager could not be asked whether it manages a port, the tunnel took it.
 - Network ports: a port that NetworkManager had connected without giving it an address counted as left alone, and the tunnel
   took it. It is refused now, as every port NetworkManager manages.
 - Ctrl+Z while a tunnel started made every other nslanes command for it wait. So did a command whose messages
@@ -100,6 +112,11 @@ Menu and options:
 - The environment of a program was visible to every user in `ps` for a moment at its start.
 - WireGuard: a mistyped key was written to the journal.
 - OpenVPN: a server could raise the log level (`verb`) until OpenVPN wrote the session's keys to the journal.
+- OpenVPN: a server could choose the device of the main network the encrypted connection takes (`bind-dev`), past another
+  VPN there.
+- OpenVPN: a server could have systemd ask for a password with a text of its own, on the console and the terminals, while
+  the tunnel waited for the answer.
+- OpenVPN: packets sent to its port by anybody slowed the tunnel down to a fraction.
 - OpenVPN: with a comment after the tag of a block (`<key> # mine`), or a tag in capitals, parts of the key, or the user
   name and password, were written to the journal as directives left out. The comment is accepted now; a line that starts
   with `<` and does not begin a block is refused.

@@ -355,6 +355,7 @@ errors 'die_with' 127 '' die_with 127 'not found';           is 'die_with: the m
 errors 'die' 1 '' die $'a\e[2J\nb';                          is 'die: no control characters' 'nslanes: a?[2J?b' "$out"
 errors 'die in the menu' 1 in_menu=1 die x;                  is 'die: the menu ends first' "[menu off]${nl}nslanes: x" "$out"
 errors 'die for a launcher' 1 DISPLAY=:0 die broken;         is 'die for a launcher: a notification' broken "$notified"
+errors 'a notification' 1 DISPLAY=:0 die 'a <b>server</b>'; is 'a notification: no markup' 'a ‹b>server‹/b>' "$notified"
 errors 'die on Wayland' 1 WAYLAND_DISPLAY=w die broken;      is 'die on Wayland: a notification' broken "$notified"
 : >"$t/errfile"
 errors 'die for the menu' 1 "DISPLAY=:0 NSLANES_ERRFILE=$t/errfile" die broken

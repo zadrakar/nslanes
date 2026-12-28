@@ -114,13 +114,19 @@ if [[ ${1:-} == @(--inside|--inside-shell) ]]; then
     exec /usr/bin/env -u SHLVL "${nsl_rest[@]}" "$@"    # bash itself exports SHLVL
 fi
 
+# Where its temporary files go: not to somebody else's runtime directory (XDG_RUNTIME_DIR is left over after su), whose
+# owner could replace them
+nsl_tmp=/tmp
+[[ ! -d ${XDG_RUNTIME_DIR:-} || ! -O $XDG_RUNTIME_DIR ]] || nsl_tmp=$XDG_RUNTIME_DIR
+
 # notify TEXT – an error of a program started without any terminal (a launcher, a panel) as a notification; when the menu
 # started it, into the menu's file
 notify() {
     if [[ -n ${NSLANES_ERRFILE:-} ]]; then
         [[ ! -w $NSLANES_ERRFILE ]] || printf '%s\n' "$1" >"$NSLANES_ERRFILE"
     elif [[ ! -t 0 && ! -t 1 && ! -t 2 && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
-        notify-send -a nslanes -i dialog-error nslanes "$1" 2>/dev/null || true
+        # (it may quote a server; some desktops take <…> for markup)
+        notify-send -a nslanes -i dialog-error nslanes "${1//</‹}" 2>/dev/null || true
     fi
 }
 # die TEXT – with the exit status 1; die_with STATUS TEXT

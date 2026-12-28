@@ -102,6 +102,8 @@ is 'the umask' 0027 "$(umask 027; nslanes_env "$T/bin/nslanes" home sh -c umask 
 stand_in mktemp <<<'f=$(/usr/bin/mktemp "$@"); stat -c %a "$f" >"$T/mode"; echo "$f"'
 (umask 0; nslanes_env "$T/bin/nslanes" home true </dev/null); rm "$T/bin/mktemp"
 is 'nobody else can read the environment' 600 "$(<"$T/mode")"
+# somebody else's runtime directory (after su) is not used
+more=(XDG_RUNTIME_DIR=/); n home true; more=(); is "somebody else's runtime directory" 0 "$rc"; has "somebody else's runtime directory: /tmp" '/tmp/nslanes-env.' "$calls"
 n home; is 'without a command: status' 0 "$rc"; has 'without a command: the shell' "--inside-shell $T/home/nslanes-env" "$calls"
 has 'without a command: your shell' "$T/bin/shell" "$calls"
 n home nosuchcommand; is 'a command that does not exist' '127|nslanes: command not found: nosuchcommand|' "$rc|$err|$calls"

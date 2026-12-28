@@ -90,7 +90,7 @@ has_runs() {
         if kill -0 "${m##*.}" 2>/dev/null; then
             found=0
         else
-            rm -f "$m"
+            rm -f "$m" "$tmp_dir/${m##*/}.bpf"    # its filter too, when it was killed
         fi
     done
     return "$found"
@@ -135,7 +135,7 @@ idle_long() {
 # tunnel, systemd-run fails and the existing one is enough.
 start_reaper() {
     goes_down "$1" || return 0
-    used_now "$1"
+    used_now "$1" || true    # a full /run, a limit of the caller: the watcher matters more
     systemd-run --quiet --collect --unit="nslanes-reap-$1" "$HELPER" reap "$1" 2>/dev/null || true
 }
 # watch_at_exit TUNNEL – however this process ends from here on, an on-demand tunnel has a watcher. Signals are ignored
