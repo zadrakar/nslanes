@@ -14,6 +14,7 @@ outcome of each feature is checked (`PASS`, `FAIL`, or `WARN` for what depends o
 | `link` | network ports with two more network cards: a "device on the desk" in the main network's subnet, DHCP (`dhcpcd`; on demand it goes down once nothing runs in it), a network without DHCP (the start fails, a permanent tunnel is up with *no lease*), refusals (main port, virtual device, VLAN on the port, a port networkd or NetworkManager manages), a namespace called `1`, a port shared with the main network (`SHARE=yes`, `nslanes-helper port share|keep`: NetworkManager or networkd uses it while no tunnel has it), stop while a program runs, dhcpcd killed, the script's guard and `bash -p`, and what dhcpcd sends on the port (recorded by qemu, checked by `dhcp-check.py`) | all |
 | `health` | the state of running tunnels: WireGuard (idle, wrong key, dead server, two peers, `PersistentKeepalive`, no network), the endpoint's name resolved again, or for the first time after a permanent tunnel has started without it, OpenVPN (server gone and back, `verb 0`, `mute`, `keepalive`), the watcher ended or killed, who can read the files; about 11 minutes | all |
 | `menu` | the menu in tmux: keys (an arrow in two pieces, F5), the list and a tunnel's screen, every action (Firefox is a stand-in; *Share port* with a password for sudo), questions, a start cancelled with Ctrl+C, the configuration of the open tunnel removed, the terminal closed while a tunnel starts, why a tunnel failed, colours, narrower windows, the terminal afterwards | all |
+| `ibus` | typing in a tunnel: a GTK window on a hidden display (Xvfb) with ibus outside the tunnel gets real key presses – also from a terminal with another `XDG_CACHE_HOME` (AppImage). Where ibus listens on an abstract socket (Ubuntu 22.04), also that no key arrives without `IBUS_USE_PORTAL`, which nslanes sets; elsewhere that it is left alone | all |
 
 `ovpn` and `link` also check that the main network's routes and `resolv.conf` stay as they were. Every test ends with
 the units that failed and with what SELinux or AppArmor denied. `lib.sh` installs the packages on each distribution (Debian's names, translated) and
@@ -36,7 +37,7 @@ distributions' mirrors.
 
 ```bash
 mapfile -t images < <(tests/vm/images.sh)
-for t in wg ovpn link health menu; do tests/vm/run.sh $t "${images[@]}"; done
+for t in wg ovpn link health menu ibus; do tests/vm/run.sh $t "${images[@]}"; done
 ```
 
 Three VMs run at the same time (`NSLANES_VM_JOBS`); a VM takes 2–6 minutes (`health` 11). Logs go to `$NSLANES_VM_DIR` (default
@@ -44,7 +45,7 @@ Three VMs run at the same time (`NSLANES_VM_JOBS`); a VM takes 2–6 minutes (`h
 traffic of the port (`link-debian-13-port.pcap`). One VM alone: `tests/vm/vmtest.sh NAME IMAGE test-wg.sh`.
 
 In CI `.github/workflows/vm.yml` runs them on Debian and Fedora after a push to `main` or a pull request that changes the
-sources, on all six systems every week and by hand.
+sources (`ibus` on Ubuntu 22.04 too), on all six systems every week and by hand.
 
 On Ubuntu, `-4`/`-6` are refused (util-linux 2.39 and older) – the log shows the refusal instead of the result.
 Three VMs at a time need about 8 GB of memory (2 GiB each, their overlays in `$TMPDIR`); the six images take

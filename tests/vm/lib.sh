@@ -131,6 +131,15 @@ install_pkgs() {
             dhcpcd)     command -v apt-get >/dev/null && { apt-cache show dhcpcd-base >/dev/null 2>&1 && p=dhcpcd-base || p=dhcpcd5; } ;;
             python3)    command -v pacman >/dev/null && p=python ;;
             openssh-server) command -v pacman >/dev/null && p=openssh ;;
+            dbus-user-session) command -v apt-get >/dev/null || continue ;;    # the others always have it
+            ibus-gtk3)  ! command -v pacman >/dev/null || continue ;;          # a part of ibus
+            xvfb)       if command -v pacman >/dev/null; then p=xorg-server-xvfb
+                        elif ! command -v apt-get >/dev/null; then p=xorg-x11-server-Xvfb; fi ;;
+            python3-gi) if command -v pacman >/dev/null; then p=python-gobject
+                        elif command -v dnf >/dev/null; then p=python3-gobject
+                        elif command -v zypper >/dev/null; then p=python3-gobject-Gdk; fi ;;
+            gir1.2-gtk-3.0) if command -v zypper >/dev/null; then p=typelib-1_0-Gtk-3_0
+                        elif ! command -v apt-get >/dev/null; then p=gtk3; fi ;;
         esac
         out+=("$p")
     done

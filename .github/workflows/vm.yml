@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# The VM tests (tests/vm). A push or pull request: Debian and Fedora; every week (distributions change without a commit
+# The VM tests (tests/vm). A push or pull request: Debian and Fedora, and ibus on Ubuntu 22.04; every week (distributions change without a commit
 # of ours) and by hand: all six systems. Not on tags: release.yml would have published the page before this ends –
 # README, Releasing: gh workflow run vm.yml --ref main on the release commit first.
 # GitHub switches the schedule off after 60 days without activity in the repository: gh workflow enable vm.yml
@@ -50,8 +50,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [wg, ovpn, link, health, menu]
+        test: [wg, ovpn, link, health, menu, ibus]
         system: ${{ fromJSON(needs.systems.outputs.list) }}
+        include:    # always: only there ibus has an abstract socket (one more job, unless it is among the others)
+          - test: ibus
+            system: ubuntu-22.04
     name: ${{ matrix.test }} ${{ matrix.system }}
     env:
       NSLANES_VM_IMAGES: /tmp/nslanes-vm/images
