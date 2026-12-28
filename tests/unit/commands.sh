@@ -107,8 +107,9 @@ s = socket.socket(socket.AF_UNIX); s.bind("\0" + sys.argv[1]); s.listen(); time.
 }
 abstract "$T/home/.cache/ibus/dbus-test"; portal 'an abstract socket' 1
 more=(IBUS_USE_PORTAL=); portal 'an abstract socket, set by the caller' ''; more=()
-more=(XDG_CACHE_HOME="$T/cache"); portal 'an abstract socket of somebody else' unset
+more=(XDG_CACHE_HOME="$T/cache"); portal 'an abstract socket, a terminal with another XDG_CACHE_HOME' 1
 kill "$ibus_pid"; abstract "$T/cache/ibus/dbus-test"; portal 'an abstract socket in XDG_CACHE_HOME' 1; more=()
+portal 'an abstract socket of somebody else' unset
 kill "$ibus_pid"
 n -4 home sh -c 'echo $NSLANES_IP'; is '-4' "4|only -4" "$out|${calls:0:7}"
 n --ipv6 home sh -c 'echo $NSLANES_IP'; is '--ipv6' "6|only -6" "$out|${calls:0:7}"

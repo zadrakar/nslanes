@@ -67,9 +67,11 @@ fi
 
 # ibus may listen on an abstract socket (Ubuntu 22.04, Mint 21), which belongs to a network namespace, unlike one with a
 # file: from the tunnel it is out of reach, and GTK programs would drop every key. Its portal is on the session bus.
+# (XDG_CACHE_HOME may be another one here than where ibus was started: a terminal from an AppImage changes it)
 ibus_portal=
 [[ -n ${IBUS_USE_PORTAL+set} ]] ||
-    ! grep -qF " @${XDG_CACHE_HOME:-${HOME:-}/.cache}/ibus/dbus-" /proc/net/unix 2>/dev/null || ibus_portal=1
+    ! grep -qF -e " @${HOME:-}/.cache/ibus/dbus-" -e " @${XDG_CACHE_HOME:-${HOME:-}/.cache}/ibus/dbus-" \
+        /proc/net/unix 2>/dev/null || ibus_portal=1
 
 # The environment goes through a file: sudo would clear it, and in the arguments it would show up in ps.
 # The inner step deletes the file right after reading it.
